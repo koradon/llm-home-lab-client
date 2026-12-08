@@ -11,7 +11,9 @@ from jsonschema import Draft202012Validator
 
 PACKAGED_CONTRACT_PATH = Path(str(files("llm_home_lab_client") / "openapi-v1.json"))
 REPOSITORY_CONTRACT_PATH = Path(__file__).resolve().parents[2] / "contract" / "openapi-v1.json"
-CONTRACT_PATH = PACKAGED_CONTRACT_PATH if PACKAGED_CONTRACT_PATH.is_file() else REPOSITORY_CONTRACT_PATH
+CONTRACT_PATH = (
+    REPOSITORY_CONTRACT_PATH if REPOSITORY_CONTRACT_PATH.is_file() else PACKAGED_CONTRACT_PATH
+)
 
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 
