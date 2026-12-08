@@ -1,0 +1,18 @@
+{
+  "operation": {
+    "method": "POST",
+    "path": "/apply-template"
+  },
+  "status": "200",
+  "request_body": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Hello."
+      }
+    ]
+  },
+  "response_body": {
+    "prompt": "<start_of_turn>user\nHello.<end_of_turn>\n"
+  }
+}

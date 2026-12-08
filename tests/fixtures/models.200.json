@@ -1,0 +1,14 @@
+{
+  "operation": {
+    "method": "GET",
+    "path": "/models"
+  },
+  "status": "200",
+  "response_body": {
+    "data": [
+      {
+        "id": "gemma-4-e4b"
+      }
+    ]
+  }
+}

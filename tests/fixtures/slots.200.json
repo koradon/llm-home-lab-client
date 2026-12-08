@@ -1,0 +1,13 @@
+{
+  "operation": {
+    "method": "GET",
+    "path": "/slots"
+  },
+  "status": "200",
+  "response_body": [
+    {
+      "id": 0,
+      "is_processing": false
+    }
+  ]
+}

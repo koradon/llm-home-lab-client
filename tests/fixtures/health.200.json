@@ -1,0 +1,10 @@
+{
+  "operation": {
+    "method": "GET",
+    "path": "/health"
+  },
+  "status": "200",
+  "response_body": {
+    "status": "ok"
+  }
+}
