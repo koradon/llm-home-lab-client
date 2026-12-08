@@ -1,0 +1,14 @@
+{
+  "operation": {
+    "method": "POST",
+    "path": "/v1/nodes/announce"
+  },
+  "status": "202",
+  "request_body": {
+    "contract_version": "1",
+    "node_id": "node-a",
+    "base_url": "http://node-a.example:8081",
+    "catalog_revision": "example-1",
+    "reason": "startup"
+  }
+}

@@ -1,0 +1,26 @@
+# Documentation example only. Every host, address and label here is a generic placeholder.
+# The approved policy numbers below are the same values recorded in contract/openapi-v1.json
+# (GET /v1/node/capabilities, policy). They are not read by any code in this skeleton.
+
+[node]
+contract_version = "1"
+node_id = "node-a"
+base_url = "http://node-a.example:8081"
+catalog_revision = "example-1"
+launchd_label = "com.example.llm-home-lab-client"
+
+[policy]
+default_engine = "llama-cpp"
+default_model = "gemma-4-e4b"
+default_holder_ttl_s = 180
+drain_timeout_s = 180
+warm_switch_timeout_s = 300
+cold_warmup_timeout_s = 1200
+
+[engines.llama-cpp]
+kind = "managed"
+listen = "http://node-a.example:18000"
+
+[engines.external]
+kind = "observed"
+listen = "http://node-a.example:18000"

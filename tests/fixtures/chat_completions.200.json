@@ -1,0 +1,22 @@
+{
+  "operation": {
+    "method": "POST",
+    "path": "/v1/chat/completions"
+  },
+  "status": "200",
+  "request_body": {
+    "model": "gemma-4-e4b",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Say hello."
+      }
+    ],
+    "stream": false
+  },
+  "response_body": {
+    "id": "chatcmpl-example",
+    "object": "chat.completion",
+    "choices": []
+  }
+}

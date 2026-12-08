@@ -1,0 +1,20 @@
+{
+  "operation": {
+    "method": "POST",
+    "path": "/v1/nodes/announce"
+  },
+  "status": "400",
+  "request_body": {
+    "contract_version": "1",
+    "node_id": "node-a",
+    "base_url": "node-a.example:8081",
+    "catalog_revision": "example-1",
+    "reason": "startup"
+  },
+  "response_body": {
+    "error": {
+      "code": "invalid_announce",
+      "message": "base_url is not an absolute URL."
+    }
+  }
+}

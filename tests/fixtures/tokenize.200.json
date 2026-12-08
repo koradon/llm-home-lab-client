@@ -1,0 +1,16 @@
+{
+  "operation": {
+    "method": "POST",
+    "path": "/tokenize"
+  },
+  "status": "200",
+  "request_body": {
+    "content": "Hello."
+  },
+  "response_body": {
+    "tokens": [
+      9906,
+      13
+    ]
+  }
+}
