@@ -105,6 +105,8 @@ def test_passthrough_body_is_not_validated_locally(document: dict[str, Any]) -> 
         ("http://node-a.example:65535", True),
         ("http://node-a.example:65536", False),
         ("http://node-a.example:99999", False),
+        ("http://user@node-a.example:8081", False),
+        ("http://node-a.example\\evil.example:8081", False),
     ],
 )
 def test_announce_base_url_must_be_absolute_http_url(
