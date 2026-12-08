@@ -3,7 +3,7 @@ from typing import Any
 import pytest
 from openapi_spec_validator import validate
 
-from llm_home_lab_client import CONTRACT_VERSION, load_contract
+from llm_home_lab_client import load_contract
 from llm_home_lab_client.contract import HTTP_METHODS
 
 EXPECTED_OPERATIONS = {
@@ -60,8 +60,7 @@ def test_document_is_valid_openapi_31(document: dict[str, Any]) -> None:
 
 
 def test_contract_version_is_one(document: dict[str, Any]) -> None:
-    assert document["info"]["version"] == CONTRACT_VERSION
-    assert CONTRACT_VERSION == "1"
+    assert document["info"]["version"] == "1"
 
     version_schema = document["components"]["schemas"]["ContractVersion"]
 

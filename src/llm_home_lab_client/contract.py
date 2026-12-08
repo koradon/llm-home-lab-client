@@ -9,8 +9,6 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-CONTRACT_VERSION = "1"
-
 CONTRACT_PATH = Path(str(files("llm_home_lab_client") / "openapi-v1.json"))
 
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
