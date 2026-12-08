@@ -114,7 +114,7 @@
         ],
         "operationId": "switchNode",
         "summary": "Switch the active engine and model",
-        "description": "Requests a switch to the given engine and model on behalf of a holder. A request from the current holder while the same engine and model are active renews the holder TTL and answers 200. Otherwise the switch is accepted and answers 202.",
+        "description": "Requests a switch to the given engine and model on behalf of a holder. A request from the current holder while the same engine and model are active renews the holder TTL and answers 200. Otherwise the switch is accepted and answers 202. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation, so any caller with that token may act as any holder.",
         "requestBody": {
           "required": true,
           "content": {
