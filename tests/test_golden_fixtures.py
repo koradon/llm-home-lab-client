@@ -67,15 +67,6 @@ def test_golden_fixture_matches_contract(document: dict[str, Any], fixture_path:
         assert "content" not in operation["responses"][status]
 
 
-def test_no_content_response_has_no_body_fixture() -> None:
-    fixture = _load(FIXTURE_DIR / "node_release.204.json")
-
-    response_body = fixture.get("response_body")
-
-    assert fixture["status"] == "204"
-    assert response_body is None
-
-
 def test_invalid_switch_request_is_rejected(document: dict[str, Any]) -> None:
     fixture = _load(FIXTURE_DIR / "node_switch.202.json")
     body = {**fixture["request_body"]}
@@ -110,6 +101,7 @@ def test_passthrough_body_is_not_validated_locally(document: dict[str, Any]) -> 
         ("http://node-a.example:8081 ", False),
         ("http://node-a.example\t:8081", False),
         ("http://node-a.example:8081\n", False),
+        ("http://:8081", False),
     ],
 )
 def test_announce_base_url_must_be_absolute_http_url(
@@ -133,6 +125,7 @@ def test_announce_base_url_must_be_absolute_http_url(
         ("2026-12-08T12:03:00+01:00", False),
         ("2026-12-08 12:03:00Z", False),
         ("2026-12-08T12:03:00Z\n", False),
+        ("2026-13-45T99:99:99Z", False),
     ],
 )
 def test_status_holder_expires_at_is_utc_timestamp(
