@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+src/llm_home_lab_client/openapi-v1.json
