@@ -77,8 +77,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -101,8 +101,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -146,8 +146,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           },
           "404": {
             "description": "The engine or model is not known to this node.",
@@ -189,7 +189,7 @@
         ],
         "operationId": "releaseNode",
         "summary": "Release the holder",
-        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, which means the release started a revert of a held node. Answers 204 when there is no holder to release, including after the holder has lapsed and the node has reverted, and when the node was released immediately. Answers 403 when the holder does not match and force is not set. Any caller with the valid shared bearer token may set force, and the shared secret can force-release a node held by any holder. A missing or invalid bearer token gets 401 on every node operation, and a holder mismatch with force not set gets 403. When holder_expires_at passes, the node reverts to the default model and clears the holder without a release call.",
+        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, which means the release started a revert of a held node. Answers 204 when there is no holder to release, including after the holder has lapsed and the node has reverted, and when the node was released immediately. Answers 403 when the holder does not match and force is not set. Any caller with the valid shared bearer token may set force, and the shared secret can force-release a node held by any holder. A missing or invalid bearer token gets 403 on every node operation, and a holder mismatch with force not set also gets 403. When holder_expires_at passes, the node reverts to the default model and clears the holder without a release call.",
         "requestBody": {
           "required": true,
           "content": {
@@ -214,11 +214,8 @@
           "204": {
             "description": "The node was released."
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
           "403": {
-            "description": "The holder does not match and force was not set.",
+            "description": "The bearer token is missing or invalid, or the holder does not match and force is not set.",
             "content": {
               "application/json": {
                 "schema": {
@@ -237,7 +234,7 @@
         ],
         "operationId": "announceNode",
         "summary": "Announce this node to the gateway",
-        "description": "Served by the llm-home-lab gateway. The node sends this request as a client; the node daemon does not serve this route. The node presents the same shared bearer token it uses for node operations. The gateway rejects a missing or invalid bearer token with 401.",
+        "description": "Served by the llm-home-lab gateway. The node sends this request as a client; the node daemon does not serve this route. The node presents the same shared bearer token it uses for node operations. The gateway rejects a missing or invalid bearer token with 403.",
         "servers": [
           {
             "url": "http://gateway.example:8080",
@@ -268,8 +265,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -303,8 +300,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -328,8 +325,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -353,8 +350,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -378,8 +375,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -413,8 +410,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -448,8 +445,8 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
           }
         }
       }
@@ -464,7 +461,7 @@
       }
     },
     "responses": {
-      "Unauthorized": {
+      "InvalidBearer": {
         "description": "Missing or invalid Bearer token.",
         "content": {
           "application/json": {

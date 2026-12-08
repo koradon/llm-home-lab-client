@@ -3,7 +3,7 @@
     "method": "GET",
     "path": "/v1/node/capabilities"
   },
-  "status": "401",
+  "status": "403",
   "response_body": {
     "error": {
       "code": "unauthorized",
