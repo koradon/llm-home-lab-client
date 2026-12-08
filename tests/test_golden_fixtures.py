@@ -53,7 +53,10 @@ def test_golden_fixture_matches_contract(document: dict[str, Any], fixture_path:
 
     assert status in operation["responses"]
 
-    if "request_body" in fixture:
+    if "request_body" in fixture and fixture.get("request_valid", True) is False:
+        with pytest.raises(ValidationError):
+            validate_request_body(document, path, method, fixture["request_body"])
+    elif "request_body" in fixture:
         validate_request_body(document, path, method, fixture["request_body"])
     else:
         assert "requestBody" not in operation

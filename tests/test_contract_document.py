@@ -85,26 +85,26 @@ def test_health_is_public_and_node_operations_require_bearer(document: dict[str,
     assert document["components"]["securitySchemes"]["bearerAuth"]["scheme"] == "bearer"
 
 
-def test_passthrough_operations_are_marked(document: dict[str, Any]) -> None:
-    marked = {
+def test_passthrough_operations_are_tagged(document: dict[str, Any]) -> None:
+    tagged = {
         path
         for path, item in document["paths"].items()
         for method in HTTP_METHODS
-        if method in item and item[method].get("x-passthrough") is True
+        if method in item and "passthrough" in item[method].get("tags", [])
     }
 
-    assert marked == PASSTHROUGH_PATHS
+    assert tagged == PASSTHROUGH_PATHS
 
 
-def test_node_operations_are_not_marked_passthrough(document: dict[str, Any]) -> None:
-    marked = {
+def test_node_operations_are_not_tagged_passthrough(document: dict[str, Any]) -> None:
+    tagged = {
         path
         for path, item in document["paths"].items()
         for method in HTTP_METHODS
-        if method in item and item[method].get("x-passthrough") is True
+        if method in item and "passthrough" in item[method].get("tags", [])
     }
 
-    assert marked.isdisjoint(NODE_PATHS)
+    assert tagged.isdisjoint(NODE_PATHS)
 
 
 @pytest.mark.parametrize(

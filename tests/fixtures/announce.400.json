@@ -4,6 +4,7 @@
     "path": "/v1/nodes/announce"
   },
   "status": "400",
+  "request_valid": false,
   "request_body": {
     "contract_version": "1",
     "node_id": "node-a",
@@ -14,7 +15,7 @@
   "response_body": {
     "error": {
       "code": "invalid_announce",
-      "message": "base_url is not an absolute URL."
+      "message": "base_url must be an absolute http or https URL."
     }
   }
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +11,7 @@ from jsonschema import Draft202012Validator
 
 CONTRACT_VERSION = "1"
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-CONTRACT_PATH = REPO_ROOT / "contract" / "openapi-v1.json"
+CONTRACT_PATH = Path(str(files("llm_home_lab_client") / "openapi-v1.json"))
 
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 

@@ -28,7 +28,7 @@
     },
     {
       "name": "announce",
-      "description": "Node announcement to the gateway."
+      "description": "Node announcement to the gateway. Served by the gateway; the node is the client."
     },
     {
       "name": "passthrough",
@@ -189,7 +189,7 @@
         ],
         "operationId": "releaseNode",
         "summary": "Release the holder",
-        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, 204 when the node was released immediately, and 403 when the holder does not match and force is not set.",
+        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, 204 when the node was released immediately, and 403 when the holder does not match and force is not set. Any caller with the valid shared bearer token may set force, and the shared secret can force-release a node held by any holder. A missing or invalid bearer token gets 401 on every node operation, and a holder mismatch with force not set gets 403.",
         "requestBody": {
           "required": true,
           "content": {
@@ -237,6 +237,13 @@
         ],
         "operationId": "announceNode",
         "summary": "Announce this node to the gateway",
+        "description": "Served by the llm-home-lab gateway. The node sends this request as a client; the node daemon does not serve this route.",
+        "servers": [
+          {
+            "url": "http://gateway.example:8080",
+            "description": "Gateway. Documentation placeholder only."
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -275,7 +282,6 @@
         "operationId": "passthroughChatCompletions",
         "summary": "Chat completions (passthrough)",
         "description": "Forwarded unchanged to the active inference engine. The request and response bodies are not defined by this contract.",
-        "x-passthrough": true,
         "requestBody": {
           "required": true,
           "content": {
@@ -311,7 +317,6 @@
         "operationId": "passthroughProps",
         "summary": "Engine properties (passthrough)",
         "description": "Forwarded unchanged to the active inference engine.",
-        "x-passthrough": true,
         "responses": {
           "200": {
             "description": "The engine's response, forwarded unchanged.",
@@ -337,7 +342,6 @@
         "operationId": "passthroughModels",
         "summary": "Engine models (passthrough)",
         "description": "Forwarded unchanged to the active inference engine.",
-        "x-passthrough": true,
         "responses": {
           "200": {
             "description": "The engine's response, forwarded unchanged.",
@@ -363,7 +367,6 @@
         "operationId": "passthroughSlots",
         "summary": "Engine slots (passthrough)",
         "description": "Forwarded unchanged to the active inference engine.",
-        "x-passthrough": true,
         "responses": {
           "200": {
             "description": "The engine's response, forwarded unchanged.",
@@ -389,7 +392,6 @@
         "operationId": "passthroughTokenize",
         "summary": "Tokenize (passthrough)",
         "description": "Forwarded unchanged to the active inference engine.",
-        "x-passthrough": true,
         "requestBody": {
           "required": true,
           "content": {
@@ -425,7 +427,6 @@
         "operationId": "passthroughApplyTemplate",
         "summary": "Apply chat template (passthrough)",
         "description": "Forwarded unchanged to the active inference engine.",
-        "x-passthrough": true,
         "requestBody": {
           "required": true,
           "content": {
@@ -879,7 +880,7 @@
           },
           "base_url": {
             "type": "string",
-            "format": "uri"
+            "pattern": "^https?://[^/?#\\s]+"
           },
           "catalog_revision": {
             "type": "string"
