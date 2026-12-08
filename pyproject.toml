@@ -4,11 +4,10 @@ version = "0.1.0"
 description = "Node-side client skeleton for the llm-home-lab OpenAPI v1 contract."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["jsonschema>=4.23"]
 
 [dependency-groups]
 dev = [
-    "jsonschema>=4.23",
     "mypy>=1.11",
     "openapi-spec-validator>=0.7.1",
     "pytest>=8.3",

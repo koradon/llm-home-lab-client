@@ -109,6 +109,7 @@ def test_passthrough_body_is_not_validated_locally(document: dict[str, Any]) -> 
         ("ftp://node-a.example", False),
         ("http://node-a.example:8081 ", False),
         ("http://node-a.example\t:8081", False),
+        ("http://node-a.example:8081\n", False),
     ],
 )
 def test_announce_base_url_must_be_absolute_http_url(
@@ -131,6 +132,7 @@ def test_announce_base_url_must_be_absolute_http_url(
         (None, True),
         ("2026-12-08T12:03:00+01:00", False),
         ("2026-12-08 12:03:00Z", False),
+        ("2026-12-08T12:03:00Z\n", False),
     ],
 )
 def test_status_holder_expires_at_is_utc_timestamp(
