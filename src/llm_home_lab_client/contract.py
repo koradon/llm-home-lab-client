@@ -67,6 +67,14 @@ def _response_segments(document: dict[str, Any], path: str, method: str, status:
     return segments
 
 
+def get_response(document: dict[str, Any], path: str, method: str, status: str) -> dict[str, Any]:
+    """Return the response object for ``status``, following a local ``$ref`` if present."""
+    response: dict[str, Any] = document
+    for segment in _response_segments(document, path, method, status):
+        response = response[segment]
+    return response
+
+
 def validate_response_body(
     document: dict[str, Any], path: str, method: str, status: str, body: Any
 ) -> None:

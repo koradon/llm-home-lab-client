@@ -8,6 +8,7 @@ from jsonschema import ValidationError
 from llm_home_lab_client import load_contract
 from llm_home_lab_client.contract import (
     get_operation,
+    get_response,
     validate_request_body,
     validate_response_body,
 )
@@ -64,7 +65,7 @@ def test_golden_fixture_matches_contract(document: dict[str, Any], fixture_path:
     if "response_body" in fixture:
         validate_response_body(document, path, method, status, fixture["response_body"])
     else:
-        assert "content" not in operation["responses"][status]
+        assert "content" not in get_response(document, path, method, status)
 
 
 def test_invalid_switch_request_is_rejected(document: dict[str, Any]) -> None:
