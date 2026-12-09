@@ -104,10 +104,64 @@ def _gguf_string(text: str) -> bytes:
     return struct.pack("<Q", len(encoded)) + encoded
 
 
-def _gguf_file(path: Path, entries: list[bytes]) -> Path:
-    header = b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", 0, len(entries))
+def _gguf_file(path: Path, entries: list[bytes], *, version: int = 3) -> Path:
+    header = b"GGUF" + struct.pack("<I", version) + struct.pack("<QQ", 0, len(entries))
     path.write_bytes(header + b"".join(entries))
     return path
+
+
+def test_section_ctx_alias_overrides_default_with_other_spelling(tmp_path: Path) -> None:
+    paths = _paths(
+        tmp_path,
+        "[*]\nctx-size = 32768\nnp = 2\n"
+        "[override-positive]\nmodel = /nowhere/a.gguf\nc = 8192\n"
+        "[override-zero]\nmodel = /nowhere/b.gguf\nc = 0\n"
+        "[inherited]\nmodel = /nowhere/c.gguf\n",
+    )
+
+    models = _models(paths, _trained)
+
+    assert models["override-positive"].context_window == 8192
+    assert models["override-zero"].context_window == TRAINED_PER_SLOT * 2
+    assert models["inherited"].context_window == 32768
+
+
+def test_section_c_overrides_zero_default_ctx_size_even_without_trained_window(
+    tmp_path: Path,
+) -> None:
+    paths = _paths(
+        tmp_path,
+        "[*]\nctx-size = 0\n[small]\nmodel = /nowhere/small.gguf\nc = 8192\n",
+    )
+
+    models = _models(paths, lambda _path: None)
+
+    assert models["small"].context_window == 8192
+
+
+def test_section_parallel_alias_overrides_default_np_and_vice_versa(tmp_path: Path) -> None:
+    from_np = _paths(
+        tmp_path,
+        "[*]\nnp = 8\n"
+        "[by-parallel]\nmodel = /nowhere/a.gguf\nparallel = 2\n"
+        "[inherited]\nmodel = /nowhere/b.gguf\n",
+    )
+
+    models_from_np = _models(from_np, _trained)
+
+    assert models_from_np["by-parallel"].parallel == 2
+    assert models_from_np["by-parallel"].context_window == TRAINED_PER_SLOT * 2
+    assert models_from_np["inherited"].parallel == 8
+
+    from_parallel = _paths(
+        tmp_path,
+        "[*]\nparallel = 8\n[by-np]\nmodel = /nowhere/c.gguf\nnp = 3\n",
+    )
+
+    models_from_parallel = _models(from_parallel, _trained)
+
+    assert models_from_parallel["by-np"].parallel == 3
+    assert models_from_parallel["by-np"].context_window == TRAINED_PER_SLOT * 3
 
 
 def test_gguf_header_reader_returns_the_trained_context_length(tmp_path: Path) -> None:
@@ -119,6 +173,43 @@ def test_gguf_header_reader_returns_the_trained_context_length(tmp_path: Path) -
     model = _gguf_file(tmp_path / "synthetic.gguf", entries)
 
     assert read_trained_context(model) == 131072
+
+
+def test_gguf_header_reader_accepts_v2_and_rejects_unsupported_versions(tmp_path: Path) -> None:
+    entries = [
+        _gguf_string("gemma4.context_length") + struct.pack("<I", 4) + struct.pack("<I", 65536),
+    ]
+    v2 = _gguf_file(tmp_path / "v2.gguf", entries, version=2)
+    v1 = _gguf_file(tmp_path / "v1.gguf", entries, version=1)
+    v4 = _gguf_file(tmp_path / "v4.gguf", entries, version=4)
+    big_endian_v3 = _gguf_file(tmp_path / "be3.gguf", entries, version=0x03000000)
+
+    assert read_trained_context(v2) == 65536
+    assert read_trained_context(v1) is None
+    assert read_trained_context(v4) is None
+    assert read_trained_context(big_endian_v3) is None
+
+
+def test_gguf_header_reader_returns_none_on_overflowing_array_skip(tmp_path: Path) -> None:
+    huge_array = (
+        _gguf_string("tokenizer.ggml.scores")
+        + struct.pack("<I", 9)
+        + struct.pack("<I", 6)
+        + struct.pack("<Q", (1 << 63) - 1)
+    )
+    corrupt = _gguf_file(tmp_path / "corrupt.gguf", [huge_array])
+    paths = _paths(
+        tmp_path,
+        f"[corrupt]\nmodel = {corrupt}\nnp = 2\n"
+        "[explicit]\nmodel = /nowhere/explicit.gguf\nc = 8192\n",
+    )
+
+    trained = read_trained_context(corrupt)
+    models = {m.id: m for m in scan_llama_cpp(paths, None)}
+
+    assert trained is None
+    assert "corrupt" not in models
+    assert models["explicit"].context_window == 8192
 
 
 def test_gguf_header_reader_returns_none_without_the_key_or_for_non_gguf(tmp_path: Path) -> None:

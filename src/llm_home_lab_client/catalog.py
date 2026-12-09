@@ -26,6 +26,7 @@ LLAMA_ENGINE = "llama-cpp"
 SPLASH_ENGINE = "splash"
 DEFAULT_CONTEXT_WINDOW = 4096
 GGUF_MAGIC = b"GGUF"
+GGUF_VERSIONS = frozenset({2, 3})
 CONTEXT_KEY_SUFFIX = ".context_length"
 GGUF_STRING = 8
 GGUF_ARRAY = 9
@@ -168,18 +169,18 @@ def _skip_gguf_array(handle: BinaryIO) -> None:
 def read_trained_context(path: Path) -> int | None:
     """Return the trained context window from a GGUF header (``<arch>.context_length``).
 
-    Returns None when the file is missing, is not GGUF, or does not declare the key. Only the
-    header key/value section is read.
+    Returns None when the file is missing, is not GGUF v2/v3, or does not declare the key. Only
+    the header key/value section is read.
     """
     try:
         with path.open("rb") as handle:
             if handle.read(4) != GGUF_MAGIC:
                 return None
             (version,) = struct.unpack("<I", handle.read(4))
-            counts = struct.unpack(
-                "<II" if version == 1 else "<QQ", handle.read(8 if version == 1 else 16)
-            )
-            for _ in range(counts[1]):
+            if version not in GGUF_VERSIONS:
+                return None
+            _, kv_count = struct.unpack("<QQ", handle.read(16))
+            for _ in range(kv_count):
                 key = _read_gguf_string(handle)
                 (value_type,) = struct.unpack("<I", handle.read(4))
                 if value_type == GGUF_STRING:
@@ -197,19 +198,28 @@ def read_trained_context(path: Path) -> int | None:
                         return int(value)
                 else:
                     return None
-    except (OSError, struct.error, ValueError):
+    except (OSError, OverflowError, struct.error, ValueError):
         return None
     return None
 
 
+def _option(
+    section: Mapping[str, str], defaults: Mapping[str, str], *names: str
+) -> str | None:
+    for source in (section, defaults):
+        for name in names:
+            if name in source:
+                return source[name]
+    return None
+
+
 def _context_window(
-    spec: dict[str, str], model_path: Path, parallel: int, trained: TrainedContextReader
+    raw: str | None, model_path: Path, parallel: int, trained: TrainedContextReader
 ) -> int:
     """Explicit positive ``ctx-size`` or ``c`` is used as written. Otherwise the llama-server total
     is the trained per-slot window times the slot count. Raises ValueError when that is unknown."""
-    key = "ctx-size" if "ctx-size" in spec else ("c" if "c" in spec else None)
-    if key is not None:
-        explicit = int(spec[key])
+    if raw is not None:
+        explicit = int(raw)
         if explicit > 0:
             return explicit
     per_slot = trained(model_path)
@@ -230,34 +240,41 @@ def scan_llama_cpp(
     except (configparser.Error, OSError, ValueError) as exc:
         LOG.error("models.ini is unreadable; no llama.cpp models are offered: %s", exc)
         return ()
-    defaults = dict(parser["*"]) if parser.has_section("*") else {}
+    defaults: Mapping[str, str] = parser["*"] if parser.has_section("*") else {}
 
     models: list[Model] = []
     for section in parser.sections():
         if section == "*":
             continue
-        spec = {**defaults, **dict(parser[section])}
-        if "model" not in spec:
+        section_spec = parser[section]
+        raw_model = _option(section_spec, defaults, "model")
+        if raw_model is None:
             continue
-        model_path = Path(spec["model"]).expanduser()
+        model_path = Path(raw_model).expanduser()
         weights = _resolve_weights(model_path, paths.gguf_cache)
         size_gb = round(_file_size(weights) / GIB, 2) if weights is not None else 0.0
         try:
-            parallel = int(spec.get("np", spec.get("parallel", "1")))
+            raw_parallel = _option(section_spec, defaults, "np", "parallel")
+            parallel = int("1" if raw_parallel is None else raw_parallel)
             if parallel < 1:
                 raise ValueError("slot count must be at least 1")
             context_window = _context_window(
-                spec, weights if weights is not None else model_path, parallel, trained
+                _option(section_spec, defaults, "ctx-size", "c"),
+                weights if weights is not None else model_path,
+                parallel,
+                trained,
             )
+            aliases_raw = _option(section_spec, defaults, "alias") or ""
+            tool_calling_raw = _option(section_spec, defaults, "tool-calling") or "false"
             models.append(
                 Model(
                     id=section,
                     presence="hot" if section == loaded_model else "cold",
                     weights_present=weights is not None,
-                    aliases=tuple(a.strip() for a in spec.get("alias", "").split(",") if a.strip()),
+                    aliases=tuple(a.strip() for a in aliases_raw.split(",") if a.strip()),
                     context_window=context_window,
                     parallel=parallel,
-                    tool_calling=_flag(spec.get("tool-calling", "false")),
+                    tool_calling=_flag(tool_calling_raw),
                     estimated_ram_gb=size_gb,
                     ram_measured=False,
                     model_path=str(weights if weights is not None else model_path),
