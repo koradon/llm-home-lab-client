@@ -110,6 +110,7 @@ async def run(config: NodeConfig, token: str) -> None:
         finally:
             for task in background:
                 task.cancel()
+            await asyncio.gather(*background, return_exceptions=True)
             await node.shutdown()
             await runner.cleanup()
 

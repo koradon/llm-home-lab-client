@@ -481,3 +481,37 @@ def test_passthrough_is_refused_with_503_when_no_engine_serves(tmp_path: Path) -
             return raised.value.status
 
     assert asyncio.run(scenario()) == 503
+
+
+def test_a_second_switch_while_a_transition_is_pending_is_refused_and_keeps_the_holder(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[int, int, str, str | None]:
+        async with running_node(config) as node:
+            accepted, _ = node.switch(
+                engine="llama-cpp",
+                model=SECOND_MODEL,
+                holder=HOLDER,
+                ttl_s=None,
+                drain_timeout_s=None,
+                warmup_timeout_s=None,
+            )
+            with pytest.raises(NodeError) as raised:
+                node.switch(
+                    engine="llama-cpp",
+                    model=SECOND_MODEL,
+                    holder=HOLDER,
+                    ttl_s=None,
+                    drain_timeout_s=None,
+                    warmup_timeout_s=None,
+                )
+            return accepted, raised.value.status, raised.value.code, node.status()["holder"]
+
+    accepted, status, code, holder = asyncio.run(scenario())
+
+    assert accepted == 202
+    assert status == 409
+    assert code == "transition_in_progress"
+    assert holder == HOLDER

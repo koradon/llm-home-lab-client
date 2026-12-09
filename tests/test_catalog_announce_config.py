@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import aiohttp
@@ -14,11 +15,12 @@ from llm_home_lab_client.announce import (
 )
 from llm_home_lab_client.catalog import (
     Catalog,
+    build_catalog,
     fetch_splash_status,
     scan_llama_cpp,
     scan_splash,
 )
-from llm_home_lab_client.config import load_config
+from llm_home_lab_client.config import EngineConfig, load_config
 from llm_home_lab_client.contract import load_contract, validate_request_body
 from tests.support import DEFAULT_MODEL, MISSING_MODEL, SECOND_MODEL, make_config, write_catalog
 
@@ -198,3 +200,60 @@ def test_observed_engine_is_not_launchable() -> None:
 
     with pytest.raises(KeyError):
         config.managed_engine("external")
+
+
+def test_models_ini_sections_below_one_are_skipped(tmp_path: Path) -> None:
+    paths = write_catalog(tmp_path)
+    model = str(tmp_path / "missing.gguf")
+    paths.models_ini.write_text(
+        f"[zero-ctx]\nmodel = {model}\nc = 0\n\n"
+        f"[zero-slots]\nmodel = {model}\nnp = 0\n\n"
+        f"[negative-slots]\nmodel = {model}\nnp = -2\n\n"
+        f"[plain]\nmodel = {model}\n",
+        encoding="utf-8",
+    )
+
+    models = scan_llama_cpp(paths, loaded_model=None)
+
+    assert [m.id for m in models] == ["plain"]
+    assert models[0].context_window == 4096
+    assert models[0].parallel == 1
+
+
+def test_splash_is_probed_on_loopback_when_its_listen_names_another_host(tmp_path: Path) -> None:
+    hf = tmp_path / "hf"
+    snapshot = hf / "models--org--small" / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+    (snapshot / "model.safetensors").write_bytes(b"w")
+    app = web.Application()
+
+    async def ready(request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok"})
+
+    async def status(request: web.Request) -> web.Response:
+        return web.json_response({"model": "org/small"})
+
+    app.router.add_get("/ready", ready)
+    app.router.add_get("/status", status)
+
+    async def scenario() -> Catalog:
+        async with TestServer(app) as server:
+            config = make_config(tmp_path)
+            splash = EngineConfig(
+                name="splash",
+                kind="managed",
+                listen=f"http://node-a.example:{server.port}",
+                command=("splash-server",),
+                ready_path="/ready",
+            )
+            config = replace(
+                config,
+                engines={**config.engines, "splash": splash},
+                paths=replace(config.paths, hf_cache=hf),
+            )
+            async with aiohttp.ClientSession() as session:
+                return await build_catalog(config, session, (None, None))
+
+    catalog = asyncio.run(scenario())
+
+    assert [(m.id, m.presence) for m in catalog.engines["splash"]] == [("org/small", "hot")]

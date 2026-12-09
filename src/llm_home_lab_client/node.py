@@ -187,9 +187,12 @@ class NodeService:
                 self._state = "error"
                 self._last_error = f"default model {model_id} is not in the catalog"
                 LOG.error(self._last_error)
-                return
-            await self._activate_locked(engine, model, self._config.policy.cold_warmup_timeout_s)
-            self._clear_stage()
+            else:
+                await self._activate_locked(
+                    engine, model, self._config.policy.cold_warmup_timeout_s
+                )
+                self._clear_stage()
+        await self.refresh_catalog(announce_change=True)
 
     # ----- node operations -------------------------------------------------------------
 
@@ -215,7 +218,7 @@ class NodeService:
             raise NodeError(412, "weights_missing", f"weights for {model!r} are not present")
         if self._holder is not None and self._holder != holder:
             raise NodeError(409, "held_by_other", f"node is held by {self._holder!r}")
-        if self._state == "idle" or self._lock.locked():
+        if self._state not in ("ready", "error") or self._lock.locked():
             raise NodeError(409, "transition_in_progress", "a transition is in progress")
 
         ttl = ttl_s or self._config.policy.default_holder_ttl_s
@@ -361,8 +364,10 @@ class NodeService:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
     async def shutdown(self) -> None:
-        for task in [*self._tasks, *self._watchers]:
+        background = [*self._tasks, *self._watchers]
+        for task in background:
             task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         async with self._lock:
             await self._stop_child_locked()
 
@@ -470,6 +475,7 @@ class NodeService:
             self._clear_holder()
             self._clear_stage()
             self._state = "error"
+        await self.refresh_catalog(announce_change=True)
 
     async def _switch_locked(
         self, engine: str, model: Model, drain_s: float, warm_s: float
@@ -605,8 +611,12 @@ class NodeService:
             engine, model_id = self._default_pair()
             model = self._catalog.find(engine, model_id)
             if model is None:
-                return
-            await self._activate_locked(
-                engine, model, float(self._config.policy.cold_warmup_timeout_s)
-            )
-            self._clear_stage()
+                self._clear_holder()
+            else:
+                await self._activate_locked(
+                    engine, model, float(self._config.policy.cold_warmup_timeout_s)
+                )
+                if self._serving(engine, model_id):
+                    self._clear_holder()
+                self._clear_stage()
+        await self.refresh_catalog(announce_change=True)

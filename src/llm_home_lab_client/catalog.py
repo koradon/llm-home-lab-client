@@ -132,14 +132,18 @@ def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
         weights = _resolve_weights(model_path, paths.gguf_cache)
         size_gb = round(_file_size(weights) / GIB, 2) if weights is not None else 0.0
         try:
+            context_window = int(spec.get("ctx-size", spec.get("c", DEFAULT_CONTEXT_WINDOW)))
+            parallel = int(spec.get("np", spec.get("parallel", "1")))
+            if context_window < 1 or parallel < 1:
+                raise ValueError("context window and slot count must be at least 1")
             models.append(
                 Model(
                     id=section,
                     presence="hot" if section == loaded_model else "cold",
                     weights_present=weights is not None,
                     aliases=tuple(a.strip() for a in spec.get("alias", "").split(",") if a.strip()),
-                    context_window=int(spec.get("ctx-size", spec.get("c", DEFAULT_CONTEXT_WINDOW))),
-                    parallel=int(spec.get("np", spec.get("parallel", "1"))),
+                    context_window=context_window,
+                    parallel=parallel,
                     tool_calling=_flag(spec.get("tool-calling", "false")),
                     estimated_ram_gb=size_gb,
                     ram_measured=False,
@@ -208,13 +212,9 @@ async def build_catalog(
             loaded = active_model if active_engine == name else None
             engines[name] = scan_llama_cpp(config.paths, loaded)
         elif name == SPLASH_ENGINE:
-            status = await fetch_splash_status(session, _base(engine.listen))
+            status = await fetch_splash_status(session, f"http://127.0.0.1:{engine.port}")
             loaded = active_model if active_engine == name else status.model
             engines[name] = scan_splash(config.paths.hf_cache, loaded)
         else:
             engines[name] = ()
     return Catalog(engines=engines)
-
-
-def _base(listen: str) -> str:
-    return listen.rstrip("/")
