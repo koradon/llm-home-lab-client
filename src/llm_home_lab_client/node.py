@@ -358,11 +358,6 @@ class NodeService:
 
     # ----- lifecycle -------------------------------------------------------------------
 
-    async def settle(self) -> None:
-        """Wait until every scheduled transition has finished. Used by tests and shutdown."""
-        while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
-
     async def shutdown(self) -> None:
         background = [*self._tasks, *self._watchers]
         for task in background:

@@ -18,6 +18,7 @@ from tests.support import (
     FakeClock,
     make_config,
     running_node,
+    settle,
 )
 
 DOCUMENT = load_contract()
@@ -89,7 +90,7 @@ def test_switch_moves_to_the_requested_model_and_holds_it(tmp_path: Path) -> Non
         clock = FakeClock()
         async with running_node(make_config(tmp_path), clock=clock) as node:
             code, accepted = _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             return code, accepted, node.status(), clock
 
     code, accepted, status, clock = asyncio.run(scenario())
@@ -107,7 +108,7 @@ def test_same_holder_on_the_same_model_renews_the_ttl_with_200(tmp_path: Path) -
         clock = FakeClock()
         async with running_node(make_config(tmp_path), clock=clock) as node:
             _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             clock.advance(60)
             code, renewed = _switch(node, SECOND_MODEL)
             return code, renewed, clock
@@ -122,7 +123,7 @@ def test_another_holder_is_refused_with_409(tmp_path: Path) -> None:
     async def scenario() -> int:
         async with running_node(make_config(tmp_path)) as node:
             _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             with pytest.raises(NodeError) as raised:
                 _switch(node, SECOND_MODEL, holder="someone-else")
             return raised.value.status
@@ -153,10 +154,10 @@ def test_ttl_expiry_returns_the_node_to_the_default_without_a_release(tmp_path: 
         clock = FakeClock()
         async with running_node(make_config(tmp_path), clock=clock) as node:
             _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             clock.advance(181)
             node.status()
-            await node.settle()
+            await settle(node)
             return node.status()
 
     status = asyncio.run(scenario())
@@ -170,12 +171,12 @@ def test_release_by_another_holder_is_refused_unless_forced(tmp_path: Path) -> N
     async def scenario() -> tuple[int, dict[str, Any]]:
         async with running_node(make_config(tmp_path)) as node:
             _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             with pytest.raises(NodeError) as raised:
                 node.release(holder="someone-else", force=False)
             assert raised.value.status == 403
             code = node.release(holder="someone-else", force=True)
-            await node.settle()
+            await settle(node)
             return code, node.status()
 
     code, status = asyncio.run(scenario())
@@ -189,7 +190,7 @@ def test_releasing_the_default_model_is_immediate(tmp_path: Path) -> None:
     async def scenario() -> tuple[int, dict[str, Any]]:
         async with running_node(make_config(tmp_path)) as node:
             _switch(node, DEFAULT_MODEL)
-            await node.settle()
+            await settle(node)
             code = node.release(holder=HOLDER, force=False)
             return code, node.status()
 
@@ -212,7 +213,7 @@ def test_drain_timeout_keeps_the_current_model_serving(tmp_path: Path) -> None:
         async with running_node(make_config(tmp_path)) as node:
             node.begin_request(True)
             _switch(node, SECOND_MODEL, drain_timeout_s=1)
-            await node.settle()
+            await settle(node)
             node.end_request(True)
             return node.status(), node.last_error
 
@@ -229,7 +230,7 @@ def test_failed_warmup_reverts_to_the_default_model(tmp_path: Path) -> None:
     async def scenario() -> tuple[dict[str, Any], str | None]:
         async with running_node(make_config(tmp_path, llama_extra=SLOW_EXTRA)) as node:
             _switch(node, SLOW_MODEL, warmup_timeout_s=1)
-            await node.settle()
+            await settle(node)
             return node.status(), node.last_error
 
     status, last_error = asyncio.run(scenario())
@@ -324,7 +325,7 @@ def test_a_cold_load_longer_than_the_ttl_is_not_reverted(tmp_path: Path) -> None
             await asyncio.sleep(0.2)
             clock.advance(5)
             node.status()
-            await node.settle()
+            await settle(node)
             return node.status()
 
     status = asyncio.run(scenario())
@@ -359,13 +360,13 @@ def test_a_failed_drain_never_leaves_a_non_default_model_ready(
         clock = FakeClock()
         async with running_node(config, clock=clock) as node:
             _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             node.begin_request(True)
             trigger(node, clock)
             await asyncio.sleep(1.5)
             stuck = node.status()
             node.end_request(True)
-            await node.settle()
+            await settle(node)
             return stuck, node.status()
 
     stuck, status = asyncio.run(scenario())
@@ -385,7 +386,7 @@ def test_a_failed_switch_away_keeps_the_holder_until_the_default_serves(tmp_path
         clock = FakeClock()
         async with running_node(config, clock=clock) as node:
             _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             node.begin_request(True)
             _switch(node, DEFAULT_MODEL)
             await asyncio.sleep(1.5)
@@ -394,7 +395,7 @@ def test_a_failed_switch_away_keeps_the_holder_until_the_default_serves(tmp_path
                 _switch(node, SECOND_MODEL, holder="someone-else")
             refused = raised.value.status
             node.end_request(True)
-            await node.settle()
+            await settle(node)
             return stuck, refused, node.status()
 
     stuck, refused, status = asyncio.run(scenario())
@@ -416,7 +417,7 @@ def test_a_revert_with_no_default_in_the_catalog_stops_the_child_and_clears_the_
     async def scenario() -> tuple[dict[str, Any], int]:
         async with running_node(config) as node:
             _switch(node, SECOND_MODEL)
-            await node.settle()
+            await settle(node)
             text = config.paths.models_ini.read_text(encoding="utf-8")
             config.paths.models_ini.write_text(
                 text.replace(f"[{DEFAULT_MODEL}]", "[retired]"), encoding="utf-8"
@@ -424,7 +425,7 @@ def test_a_revert_with_no_default_in_the_catalog_stops_the_child_and_clears_the_
             await node.refresh_catalog(announce_change=False)
             node.begin_request(True)
             _switch(node, SLOW_MODEL)
-            await node.settle()
+            await settle(node)
             status = node.status()
             node.end_request(True)
             with pytest.raises(NodeError) as raised:
@@ -454,7 +455,7 @@ def test_catalog_change_announces_the_new_revision(tmp_path: Path) -> None:
             with config.paths.models_ini.open("a", encoding="utf-8") as handle:
                 handle.write(f"\n[extra-model]\nmodel = {gemma}\nnp = 1\n")
             await node.refresh_catalog(announce_change=True)
-            await node.settle()
+            await settle(node)
             return initial, node.catalog_revision
 
     initial, final = asyncio.run(scenario())

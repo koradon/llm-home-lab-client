@@ -12,7 +12,14 @@ from aiohttp.test_utils import TestClient, TestServer
 from llm_home_lab_client.contract import load_contract, validate_response_body
 from llm_home_lab_client.node import NodeService
 from llm_home_lab_client.proxy import create_app
-from tests.support import SECOND_MODEL, SLOW_MODEL, free_port, make_config, running_node
+from tests.support import (
+    SECOND_MODEL,
+    SLOW_MODEL,
+    free_port,
+    make_config,
+    running_node,
+    settle,
+)
 
 DOCUMENT = load_contract()
 TOKEN = "shared-test-token"
@@ -162,7 +169,7 @@ def test_switch_then_release_by_a_wrong_holder_is_403(tmp_path: Path) -> None:
             headers=AUTH,
         )
         released = await client.post("/v1/node/release", json={"holder": "intruder"}, headers=AUTH)
-        await node.settle()
+        await settle(node)
         return switched.status, released.status, await released.json()
 
     switched, released, body = asyncio.run(_with_client(tmp_path, scenario))
@@ -187,7 +194,7 @@ def test_passthrough_is_refused_with_503_while_the_node_switches(tmp_path: Path)
         during = await client.get("/props", headers=AUTH)
         during_status = during.status
         during_body = await during.json()
-        await node.settle()
+        await settle(node)
         after = await client.get("/props", headers=AUTH)
         return during_status, during_body, after.status, node.state
 

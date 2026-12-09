@@ -164,10 +164,6 @@ class ManagedProcess:
         self._proc: asyncio.subprocess.Process | None = None
         self._exit: asyncio.Task[int] | None = None
 
-    @property
-    def argv(self) -> tuple[str, ...]:
-        return self._argv
-
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 

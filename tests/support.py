@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import socket
 import sys
@@ -174,3 +175,8 @@ async def running_node(
             yield node
         finally:
             await node.shutdown()
+
+
+async def settle(node: NodeService) -> None:
+    while node._tasks:
+        await asyncio.gather(*list(node._tasks), return_exceptions=True)
