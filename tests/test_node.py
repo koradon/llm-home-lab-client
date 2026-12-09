@@ -1,4 +1,6 @@
 import asyncio
+import os
+import signal
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
@@ -516,3 +518,107 @@ def test_a_second_switch_while_a_transition_is_pending_is_refused_and_keeps_the_
     assert status == 409
     assert code == "transition_in_progress"
     assert holder == HOLDER
+
+
+def test_crash_cleanup_blocks_concurrent_switch_and_keeps_single_owner(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    extra = ("--grandchild-pid-file", str(pid_file), "--grandchild-serves")
+    config = make_config(tmp_path, llama_extra=extra)
+
+    async def scenario() -> tuple[list[str], int, str, int]:
+        owners: list[str] = []
+        cleanup_started = asyncio.Event()
+        allow_cleanup = asyncio.Event()
+        async with running_node(config, backoff=Backoff(base_s=0.1, cap_s=0.1)) as node:
+            child = node._child
+            assert child is not None and child._proc is not None
+            leader_pid = child._proc.pid
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+            real_cleanup = child.cleanup_group
+            real_stop = child.stop
+
+            async def tracked_cleanup() -> None:
+                owners.append("cleanup")
+                cleanup_started.set()
+                await allow_cleanup.wait()
+                await real_cleanup()
+
+            async def tracked_stop() -> None:
+                owners.append("stop")
+                await real_stop()
+
+            child.cleanup_group = tracked_cleanup  # type: ignore[method-assign]
+            child.stop = tracked_stop  # type: ignore[method-assign]
+
+            os.kill(leader_pid, signal.SIGKILL)
+            await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
+            with pytest.raises(NodeError) as raised:
+                _switch(node, SECOND_MODEL)
+            allow_cleanup.set()
+            await _wait_for(lambda: node._child is not None and node._child is not child)
+            await _wait_for(lambda: node.state == "ready")
+            return owners, raised.value.status, raised.value.code, grandchild_pid
+
+    owners, refused_status, refused_code, grandchild_pid = asyncio.run(scenario())
+
+    assert owners == ["cleanup"]
+    assert refused_status == 409
+    assert refused_code == "transition_in_progress"
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild_pid, 0)
+
+
+def test_switch_stop_does_not_trigger_watcher_cleanup_group(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> list[str]:
+        owners: list[str] = []
+        async with running_node(config) as node:
+            child = node._child
+            assert child is not None
+            watchers = list(node._watchers)
+            real_cleanup = child.cleanup_group
+            real_stop = child.stop
+
+            async def tracked_cleanup() -> None:
+                owners.append("cleanup")
+                await real_cleanup()
+
+            async def tracked_stop() -> None:
+                owners.append("stop")
+                await real_stop()
+
+            child.cleanup_group = tracked_cleanup  # type: ignore[method-assign]
+            child.stop = tracked_stop  # type: ignore[method-assign]
+
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            await asyncio.gather(*watchers, return_exceptions=True)
+            return owners
+
+    owners = asyncio.run(scenario())
+
+    assert owners == ["stop"]
+
+
+def test_engine_crash_clears_slot_links(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[int, int]:
+        async with running_node(config, backoff=Backoff(base_s=0.1, cap_s=0.1)) as node:
+            first = await node.link_slot()
+            assert first is not None
+            child = node._child
+            assert child is not None and child._proc is not None
+
+            os.kill(child._proc.pid, signal.SIGKILL)
+            await _wait_for(lambda: node.state == "error")
+            await _wait_for(lambda: node.state == "ready")
+            after = await node.link_slot()
+            assert after is not None
+            return first.slot_id, after.slot_id
+
+    first_slot, after_slot = asyncio.run(scenario())
+
+    assert first_slot == 0
+    assert after_slot == 0

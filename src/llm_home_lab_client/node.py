@@ -547,14 +547,18 @@ class NodeService:
         self._model = model.id
         self._backoff.reset()
 
-    async def _stop_child_locked(self) -> None:
-        self._generation += 1
+    def _clear_engine_locked(self) -> ManagedProcess | None:
         child, self._child = self._child, None
         self._engine = None
         self._model = None
         self._engine_slots = None
         self._foreign_in_flight = 0
         self._links.clear()
+        return child
+
+    async def _stop_child_locked(self) -> None:
+        self._generation += 1
+        child = self._clear_engine_locked()
         if child is None:
             return
         self._set_stage("unload")
@@ -594,19 +598,15 @@ class NodeService:
     async def _watch_child(self, child: ManagedProcess, generation: int) -> None:
         """Mark an unexpected exit as an error, then restart the default after a backoff."""
         code = await child.wait_exit()
-        with contextlib.suppress(ProcessError):
-            await child.cleanup_group()
         async with self._lock:
             if generation != self._generation:
                 return
+            with contextlib.suppress(ProcessError):
+                await child.cleanup_group()
             LOG.error("engine process exited with code %s", code)
             self._generation += 1
             expected = self._generation
-            self._child = None
-            self._engine = None
-            self._model = None
-            self._engine_slots = None
-            self._foreign_in_flight = 0
+            self._clear_engine_locked()
             self._state = "error"
             self._last_error = f"engine exited with code {code}"
         await asyncio.sleep(self._backoff.next_delay())
