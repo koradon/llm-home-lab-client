@@ -241,6 +241,8 @@ class NodeService:
         policy = self._config.policy
         drain = drain_timeout_s or policy.drain_timeout_s
         warm = warmup_timeout_s or self._warm_timeout(target)
+        if self._child is None:
+            self._generation += 1
         self._state = "draining"
         self._set_stage("drain")
         self._spawn(
@@ -433,6 +435,9 @@ class NodeService:
             LOG.error("node task failed", exc_info=task.exception())
 
     def _schedule_revert(self, holder: str | None = None) -> None:
+        if self._child is None:
+            self._generation += 1
+        self._state = "releasing"
         engine, model_id = self._default_pair()
         model = self._catalog.find(engine, model_id)
         if model is None:
@@ -440,7 +445,6 @@ class NodeService:
             LOG.error(self._last_error)
             self._spawn(self._abandon_revert())
             return
-        self._state = "releasing"
         self._spawn(
             self._transition(
                 engine,
@@ -611,7 +615,7 @@ class NodeService:
             self._last_error = f"engine exited with code {code}"
         await asyncio.sleep(self._backoff.next_delay())
         async with self._lock:
-            if expected != self._generation:
+            if expected != self._generation or self._state != "error":
                 return
             engine, model_id = self._default_pair()
             model = self._catalog.find(engine, model_id)

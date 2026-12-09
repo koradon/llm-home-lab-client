@@ -624,3 +624,53 @@ def test_engine_crash_clears_slot_links(tmp_path: Path) -> None:
     assert first_slot == 0
     assert links_while_errored == []
     assert after_slot == 0
+
+
+def test_switch_from_error_during_backoff_cancels_default_restart_and_keeps_holder(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[int, list[str], dict[str, Any]]:
+        accepted: list[int] = []
+        activated: list[str] = []
+        switched = asyncio.Event()
+        target_node: list[NodeService] = []
+
+        def trigger_switch() -> None:
+            code, _ = _switch(target_node[0], SECOND_MODEL)
+            accepted.append(code)
+            switched.set()
+
+        class RacingBackoff(Backoff):
+            def next_delay(self) -> float:
+                asyncio.get_running_loop().call_soon(trigger_switch)
+                return 0.0
+
+        async with running_node(config, backoff=RacingBackoff()) as node:
+            target_node.append(node)
+            child = node._child
+            assert child is not None and child._proc is not None
+            watchers = list(node._watchers)
+            real_activate = node._activate_locked
+
+            async def tracked_activate(engine: str, model: Any, warm_s: float) -> None:
+                activated.append(model.id)
+                await real_activate(engine, model, warm_s)
+
+            node._activate_locked = tracked_activate  # type: ignore[method-assign]
+
+            os.kill(child._proc.pid, signal.SIGKILL)
+            await asyncio.wait_for(switched.wait(), timeout=5.0)
+            await asyncio.gather(*watchers, return_exceptions=True)
+            await settle(node)
+            return accepted[0], activated, node.status()
+
+    code, activated, status = asyncio.run(scenario())
+
+    assert code == 202
+    assert activated == [SECOND_MODEL]
+    assert status["state"] == "ready"
+    assert status["active_model"] == SECOND_MODEL
+    assert status["holder"] == HOLDER
+    assert status["holder_expires_at"] is not None
