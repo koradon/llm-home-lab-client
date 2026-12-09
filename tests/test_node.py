@@ -1228,3 +1228,147 @@ def test_a_switch_whose_target_and_default_both_fail_keeps_the_holder_until_its_
     assert recovered["state"] == "ready"
     assert recovered["active_model"] == DEFAULT_MODEL
     assert recovered["holder"] is None
+
+
+def test_failed_stop_during_held_crash_recovery_keeps_holder_and_does_not_start_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+
+    async def scenario() -> tuple[dict[str, Any], str, list[str], bool, dict[str, Any], int]:
+        async with running_node(
+            make_config(tmp_path), clock=clock, backoff=Backoff(base_s=0.05, cap_s=0.05)
+        ) as node:
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            child = node._child
+            assert child is not None and child._proc is not None
+            watchers = list(node._watchers)
+            starts = _patch_starts(monkeypatch, [])
+            real_stop = child.stop
+            stop_calls: list[int] = []
+
+            async def failing_cleanup() -> None:
+                raise ProcessError("process group survived SIGKILL")
+
+            async def tracked_stop() -> None:
+                stop_calls.append(1)
+                await real_stop()
+
+            child.cleanup_group = failing_cleanup  # type: ignore[method-assign]
+            child.stop = tracked_stop  # type: ignore[method-assign]
+
+            os.kill(child._proc.pid, signal.SIGKILL)
+            await asyncio.gather(*watchers, return_exceptions=True)
+            await asyncio.sleep(0.15)
+            await settle(node)
+            after_crash = node.status()
+            armed_until = _expires(clock, 180)
+            still_tracked = node._child is child
+            starts_after_crash = list(starts)
+
+            clock.advance(181)
+            node.status()
+            await settle(node)
+            return (
+                after_crash,
+                armed_until,
+                starts_after_crash,
+                still_tracked,
+                node.status(),
+                len(stop_calls),
+            )
+
+    after_crash, armed_until, starts_after_crash, still_tracked, recovered, stop_calls = (
+        asyncio.run(scenario())
+    )
+
+    assert after_crash["state"] == "error"
+    assert after_crash["active_model"] is None
+    assert after_crash["holder"] == HOLDER
+    assert after_crash["holder_expires_at"] == armed_until
+    assert starts_after_crash == []
+    assert still_tracked is True
+    assert stop_calls == 1
+    assert recovered["state"] == "ready"
+    assert recovered["active_model"] == DEFAULT_MODEL
+    assert recovered["holder"] is None
+
+
+def test_failed_stop_during_unheld_crash_recovery_retries_stop_before_starting_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> tuple[list[str], int, dict[str, Any]]:
+        async with running_node(
+            make_config(tmp_path), backoff=Backoff(base_s=0.05, cap_s=0.05)
+        ) as node:
+            child = node._child
+            assert child is not None and child._proc is not None
+            watchers = list(node._watchers)
+            starts = _patch_starts(monkeypatch, [])
+            real_stop = child.stop
+            stop_calls: list[int] = []
+
+            async def failing_cleanup() -> None:
+                raise ProcessError("process group survived SIGKILL")
+
+            async def tracked_stop() -> None:
+                stop_calls.append(1)
+                await real_stop()
+
+            child.cleanup_group = failing_cleanup  # type: ignore[method-assign]
+            child.stop = tracked_stop  # type: ignore[method-assign]
+
+            os.kill(child._proc.pid, signal.SIGKILL)
+            await asyncio.gather(*watchers, return_exceptions=True)
+            await settle(node)
+            return starts, len(stop_calls), node.status()
+
+    starts, stop_calls, recovered = asyncio.run(scenario())
+
+    assert stop_calls == 1
+    assert starts == [DEFAULT_MODEL]
+    assert recovered["state"] == "ready"
+    assert recovered["active_model"] == DEFAULT_MODEL
+    assert recovered["holder"] is None
+
+
+def test_failed_stop_retry_during_unheld_crash_recovery_stays_in_error_without_starting_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> tuple[list[str], bool, dict[str, Any]]:
+        async with running_node(
+            make_config(tmp_path), backoff=Backoff(base_s=0.05, cap_s=0.05)
+        ) as node:
+            child = node._child
+            assert child is not None and child._proc is not None
+            watchers = list(node._watchers)
+            starts = _patch_starts(monkeypatch, [])
+            real_stop = child.stop
+            retry_failed = False
+
+            async def failing_cleanup() -> None:
+                raise ProcessError("process group survived SIGKILL")
+
+            async def stop_failing_first_retry() -> None:
+                nonlocal retry_failed
+                if not retry_failed:
+                    retry_failed = True
+                    raise ProcessError("process group still survived SIGKILL")
+                await real_stop()
+
+            child.cleanup_group = failing_cleanup  # type: ignore[method-assign]
+            child.stop = stop_failing_first_retry  # type: ignore[method-assign]
+
+            os.kill(child._proc.pid, signal.SIGKILL)
+            await asyncio.gather(*watchers, return_exceptions=True)
+            await settle(node)
+            return starts, node._child is child, node.status()
+
+    starts, still_tracked, status = asyncio.run(scenario())
+
+    assert starts == []
+    assert still_tracked is True
+    assert status["state"] == "error"
+    assert status["active_model"] is None
+    assert status["holder"] is None

@@ -237,7 +237,7 @@ class NodeService:
         policy = self._config.policy
         drain = drain_timeout_s or policy.drain_timeout_s
         warm = warmup_timeout_s or self._warm_timeout(target)
-        if self._child is None:
+        if not self._child_running():
             self._generation += 1
         self._state = "draining"
         self._set_stage("drain")
@@ -453,7 +453,7 @@ class NodeService:
         The token marks the revert as pending until it finishes under the lock. Releases and
         expiries do not schedule another revert while the token is set, whatever state it is in.
         """
-        if self._child is None:
+        if not self._child_running():
             self._generation += 1
         self._holder_expires = None
         self._state = "releasing"
@@ -702,6 +702,7 @@ class NodeService:
     async def _watch_child(self, child: ManagedProcess, generation: int) -> None:
         """Mark an unexpected exit as an error, then restart the default after a backoff."""
         code = await child.wait_exit()
+        failed_held_cleanup = False
         async with self._lock:
             if generation != self._generation:
                 return
@@ -715,6 +716,10 @@ class NodeService:
             except ProcessError as exc:
                 self._child = child
                 self._stop_failed(exc)
+                failed_held_cleanup = self._holder is not None
+        if failed_held_cleanup:
+            await self.refresh_catalog(announce_change=True)
+            return
         await asyncio.sleep(self._backoff.next_delay())
         async with self._lock:
             if expected != self._generation or self._state != "error":
