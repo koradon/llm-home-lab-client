@@ -365,6 +365,7 @@ class NodeService:
         if model is None:
             self._last_error = f"default model {model_id} is not in the catalog"
             LOG.error(self._last_error)
+            self._spawn(self._abandon_revert())
             return
         self._state = "releasing"
         self._spawn(
@@ -399,6 +400,13 @@ class NodeService:
                 self._holder_expires = self._now() + timedelta(seconds=ttl_s)
             self._clear_stage()
         await self.refresh_catalog(announce_change=True)
+
+    async def _abandon_revert(self) -> None:
+        async with self._lock:
+            await self._stop_child_locked()
+            self._clear_holder()
+            self._clear_stage()
+            self._state = "error"
 
     async def _switch_locked(
         self, engine: str, model: Model, drain_s: float, warm_s: float

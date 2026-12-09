@@ -405,6 +405,69 @@ def test_a_failed_drain_never_leaves_a_non_default_model_ready(
     assert status["holder"] is None
 
 
+def test_a_failed_switch_away_keeps_the_holder_until_the_default_serves(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config = replace(config, policy=replace(config.policy, drain_timeout_s=1))
+
+    async def scenario() -> tuple[dict[str, Any], int, dict[str, Any]]:
+        clock = FakeClock()
+        async with running_node(config, clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await node.settle()
+            node.begin_request(True)
+            _switch(node, DEFAULT_MODEL)
+            await asyncio.sleep(1.5)
+            stuck = node.status()
+            with pytest.raises(NodeError) as raised:
+                _switch(node, SECOND_MODEL, holder="someone-else")
+            refused = raised.value.status
+            node.end_request(True)
+            await node.settle()
+            return stuck, refused, node.status()
+
+    stuck, refused, status = asyncio.run(scenario())
+
+    assert stuck["ready"] is False
+    assert stuck["active_model"] == SECOND_MODEL
+    assert stuck["holder"] == HOLDER
+    assert refused == 409
+    assert status["active_model"] == DEFAULT_MODEL
+    assert status["holder"] is None
+
+
+def test_a_revert_with_no_default_in_the_catalog_stops_the_child_and_clears_the_holder(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    config = replace(config, policy=replace(config.policy, drain_timeout_s=1))
+
+    async def scenario() -> tuple[dict[str, Any], int]:
+        async with running_node(config) as node:
+            _switch(node, SECOND_MODEL)
+            await node.settle()
+            text = config.paths.models_ini.read_text(encoding="utf-8")
+            config.paths.models_ini.write_text(
+                text.replace(f"[{DEFAULT_MODEL}]", "[retired]"), encoding="utf-8"
+            )
+            await node.refresh_catalog(announce_change=False)
+            node.begin_request(True)
+            _switch(node, SLOW_MODEL)
+            await node.settle()
+            status = node.status()
+            node.end_request(True)
+            with pytest.raises(NodeError) as raised:
+                node.begin_request(True)
+            return status, raised.value.status
+
+    status, refused = asyncio.run(scenario())
+
+    assert status["state"] == "error"
+    assert status["active_engine"] is None
+    assert status["active_model"] is None
+    assert status["holder"] is None
+    assert refused == 503
+
+
 def test_catalog_change_announces_the_new_revision(tmp_path: Path) -> None:
     changes: list[str] = []
 
