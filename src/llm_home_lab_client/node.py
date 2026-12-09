@@ -359,7 +359,7 @@ class NodeService:
         if not task.cancelled() and task.exception() is not None:
             LOG.error("node task failed", exc_info=task.exception())
 
-    def _schedule_revert(self) -> None:
+    def _schedule_revert(self, holder: str | None = None) -> None:
         engine, model_id = self._default_pair()
         model = self._catalog.find(engine, model_id)
         if model is None:
@@ -373,6 +373,8 @@ class NodeService:
                 model,
                 float(self._config.policy.drain_timeout_s),
                 float(self._warm_timeout(model)),
+                holder=holder,
+                ttl_s=0,
             )
         )
 
@@ -406,12 +408,12 @@ class NodeService:
         except ProcessError as exc:
             LOG.warning("switch to %s/%s abandoned: %s", engine, model.id, exc)
             self._last_error = str(exc)
-            self._clear_holder()
             if self._serving(*self._default_pair()):
+                self._clear_holder()
                 self._state = "ready"
             else:
                 self._state = "error"
-                self._schedule_revert()
+                self._schedule_revert(holder=self._holder)
             return
         await self._activate_locked(engine, model, warm_s)
 

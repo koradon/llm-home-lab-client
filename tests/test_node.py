@@ -399,7 +399,7 @@ def test_a_failed_drain_never_leaves_a_non_default_model_ready(
     stuck, status = asyncio.run(scenario())
 
     assert stuck["ready"] is False
-    assert stuck["holder"] is None
+    assert stuck["active_model"] == SECOND_MODEL
     assert status["active_model"] == DEFAULT_MODEL
     assert status["state"] == "ready"
     assert status["holder"] is None
