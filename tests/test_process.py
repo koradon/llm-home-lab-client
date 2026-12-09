@@ -1,6 +1,8 @@
 import asyncio
 import os
+import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -11,6 +13,7 @@ from llm_home_lab_client.process import (
     Backoff,
     ManagedProcess,
     ProcessError,
+    kill_group,
     run_command,
     wait_port_free,
 )
@@ -181,3 +184,35 @@ def test_backoff_doubles_up_to_the_cap_and_resets() -> None:
 
     assert delays == [1.0, 2.0, 4.0, 5.0, 5.0]
     assert backoff.next_delay() == 1.0
+
+
+def test_a_cancelled_stop_still_kills_a_group_that_ignores_sigterm(tmp_path: Path) -> None:
+    port = free_port()
+
+    async def wait_listening() -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5.0
+        while True:
+            try:
+                _, writer = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                if loop.time() >= deadline:
+                    raise
+                await asyncio.sleep(0.05)
+                continue
+            writer.close()
+            return
+
+    async def scenario() -> int:
+        proc = await asyncio.create_subprocess_exec(
+            *_fake(port, "--ignore-term"), stdin=subprocess.DEVNULL, start_new_session=True
+        )
+        await wait_listening()
+        stopping = asyncio.create_task(kill_group(proc, 10.0))
+        await asyncio.sleep(0.5)
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+        return await asyncio.wait_for(proc.wait(), 3.0)
+
+    assert asyncio.run(scenario()) == -signal.SIGKILL

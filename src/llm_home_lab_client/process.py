@@ -68,15 +68,19 @@ async def kill_group(proc: asyncio.subprocess.Process, grace_s: float) -> None:
     pgid = proc.pid
     _signal_group(pgid, signal.SIGTERM)
     try:
-        await asyncio.wait_for(proc.wait(), grace_s)
-    except TimeoutError:
+        try:
+            await asyncio.wait_for(proc.wait(), grace_s)
+        except TimeoutError:
+            _signal_group(pgid, signal.SIGKILL)
+            await proc.wait()
+        if await _wait_group_gone(pgid, grace_s):
+            return
         _signal_group(pgid, signal.SIGKILL)
-        await proc.wait()
-    if await _wait_group_gone(pgid, grace_s):
-        return
-    _signal_group(pgid, signal.SIGKILL)
-    if not await _wait_group_gone(pgid, grace_s):
-        raise ProcessError(f"process group {pgid} survived SIGKILL")
+        if not await _wait_group_gone(pgid, grace_s):
+            raise ProcessError(f"process group {pgid} survived SIGKILL")
+    except asyncio.CancelledError:
+        _signal_group(pgid, signal.SIGKILL)
+        raise
 
 
 async def run_command(argv: Sequence[str], timeout_s: float) -> CommandResult:
