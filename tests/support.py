@@ -64,6 +64,14 @@ np = 1
 """
 
 
+TRAINED_PER_SLOT = 131072
+
+
+def supplied_trained_context(path: Path) -> int | None:
+    """Tests supply the trained per-slot window; no GGUF file is read."""
+    return TRAINED_PER_SLOT
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -166,6 +174,7 @@ async def running_node(
             hardware=HARDWARE,
             on_catalog_change=on_change,
             clock=clock or FakeClock(),
+            trained_reader=supplied_trained_context,
             backoff=backoff,
         )
         await node.refresh_catalog(announce_change=False)

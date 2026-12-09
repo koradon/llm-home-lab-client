@@ -18,7 +18,13 @@ from typing import Any
 
 import aiohttp
 
-from llm_home_lab_client.catalog import Catalog, Model, build_catalog
+from llm_home_lab_client.catalog import (
+    Catalog,
+    Model,
+    TrainedContextReader,
+    build_catalog,
+    read_trained_context,
+)
 from llm_home_lab_client.config import EngineConfig, NodeConfig
 from llm_home_lab_client.process import POLL_S, Backoff, ManagedProcess, ProcessError, fetch_json
 from llm_home_lab_client.telemetry import HostTelemetry
@@ -86,8 +92,10 @@ class NodeService:
         on_catalog_change: ChangeCallback | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         backoff: Backoff | None = None,
+        trained_reader: TrainedContextReader = read_trained_context,
     ) -> None:
         self._config = config
+        self._trained_reader = trained_reader
         self._session = session
         self._telemetry = telemetry
         self._hardware = hardware
@@ -170,7 +178,9 @@ class NodeService:
     # ----- startup and catalog ---------------------------------------------------------
 
     async def refresh_catalog(self, *, announce_change: bool) -> None:
-        catalog = await build_catalog(self._config, self._session, (self._engine, self._model))
+        catalog = await build_catalog(
+            self._config, self._session, (self._engine, self._model), self._trained_reader
+        )
         revision = catalog.revision()
         changed = revision != self._revision
         self._catalog = catalog

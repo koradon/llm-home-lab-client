@@ -11,10 +11,11 @@ import configparser
 import hashlib
 import json
 import logging
+import struct
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import aiohttp
 
@@ -24,6 +25,26 @@ from llm_home_lab_client.process import fetch_json, probe_status
 LLAMA_ENGINE = "llama-cpp"
 SPLASH_ENGINE = "splash"
 DEFAULT_CONTEXT_WINDOW = 4096
+GGUF_MAGIC = b"GGUF"
+CONTEXT_KEY_SUFFIX = ".context_length"
+GGUF_STRING = 8
+GGUF_ARRAY = 9
+GGUF_INTEGER_TYPES = frozenset({4, 5, 10, 11})
+GGUF_SCALARS: dict[int, str] = {
+    0: "<B",
+    1: "<b",
+    2: "<H",
+    3: "<h",
+    4: "<I",
+    5: "<i",
+    6: "<f",
+    7: "<?",
+    10: "<Q",
+    11: "<q",
+    12: "<d",
+}
+GGUF_MAX_STRING = 1 << 20
+TrainedContextReader = Callable[[Path], int | None]
 GIB = 1024**3
 TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 LOG = logging.getLogger(__name__)
@@ -125,7 +146,81 @@ def _resolve_weights(model_path: Path, gguf_cache: Path) -> Path | None:
     return None
 
 
-def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
+def _read_gguf_string(handle: BinaryIO) -> str:
+    (length,) = struct.unpack("<Q", handle.read(8))
+    if length > GGUF_MAX_STRING:
+        raise ValueError("GGUF string is implausibly long")
+    return handle.read(length).decode("utf-8", errors="replace")
+
+
+def _skip_gguf_array(handle: BinaryIO) -> None:
+    (element_type,) = struct.unpack("<I", handle.read(4))
+    (count,) = struct.unpack("<Q", handle.read(8))
+    if element_type == GGUF_STRING:
+        for _ in range(count):
+            _read_gguf_string(handle)
+    elif element_type in GGUF_SCALARS:
+        handle.seek(count * struct.calcsize(GGUF_SCALARS[element_type]), 1)
+    else:
+        raise ValueError(f"unsupported GGUF array element type {element_type}")
+
+
+def read_trained_context(path: Path) -> int | None:
+    """Return the trained context window from a GGUF header (``<arch>.context_length``).
+
+    Returns None when the file is missing, is not GGUF, or does not declare the key. Only the
+    header key/value section is read.
+    """
+    try:
+        with path.open("rb") as handle:
+            if handle.read(4) != GGUF_MAGIC:
+                return None
+            (version,) = struct.unpack("<I", handle.read(4))
+            counts = struct.unpack(
+                "<II" if version == 1 else "<QQ", handle.read(8 if version == 1 else 16)
+            )
+            for _ in range(counts[1]):
+                key = _read_gguf_string(handle)
+                (value_type,) = struct.unpack("<I", handle.read(4))
+                if value_type == GGUF_STRING:
+                    _read_gguf_string(handle)
+                elif value_type == GGUF_ARRAY:
+                    _skip_gguf_array(handle)
+                elif value_type in GGUF_SCALARS:
+                    fmt = GGUF_SCALARS[value_type]
+                    (value,) = struct.unpack(fmt, handle.read(struct.calcsize(fmt)))
+                    if (
+                        key.endswith(CONTEXT_KEY_SUFFIX)
+                        and value_type in GGUF_INTEGER_TYPES
+                        and value > 0
+                    ):
+                        return int(value)
+                else:
+                    return None
+    except (OSError, struct.error, ValueError):
+        return None
+    return None
+
+
+def _context_window(
+    spec: dict[str, str], model_path: Path, parallel: int, trained: TrainedContextReader
+) -> int:
+    """Explicit positive ``ctx-size`` or ``c`` is used as written. Otherwise the llama-server total
+    is the trained per-slot window times the slot count. Raises ValueError when that is unknown."""
+    key = "ctx-size" if "ctx-size" in spec else ("c" if "c" in spec else None)
+    if key is not None:
+        explicit = int(spec[key])
+        if explicit > 0:
+            return explicit
+    per_slot = trained(model_path)
+    if per_slot is None or per_slot < 1:
+        raise ValueError("trained context window cannot be read and no positive ctx-size is set")
+    return per_slot * parallel
+
+
+def scan_llama_cpp(
+    paths: Paths, loaded_model: str | None, trained: TrainedContextReader = read_trained_context
+) -> tuple[Model, ...]:
     """Read ``models.ini`` presets. Each section is one model; ``np`` is its slot count."""
     if not _checked(Path.is_file, paths.models_ini):
         return ()
@@ -148,10 +243,12 @@ def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
         weights = _resolve_weights(model_path, paths.gguf_cache)
         size_gb = round(_file_size(weights) / GIB, 2) if weights is not None else 0.0
         try:
-            context_window = int(spec.get("ctx-size", spec.get("c", DEFAULT_CONTEXT_WINDOW)))
             parallel = int(spec.get("np", spec.get("parallel", "1")))
-            if context_window < 1 or parallel < 1:
-                raise ValueError("context window and slot count must be at least 1")
+            if parallel < 1:
+                raise ValueError("slot count must be at least 1")
+            context_window = _context_window(
+                spec, weights if weights is not None else model_path, parallel, trained
+            )
             models.append(
                 Model(
                     id=section,
@@ -221,6 +318,7 @@ async def build_catalog(
     config: NodeConfig,
     session: aiohttp.ClientSession,
     active: tuple[str | None, str | None],
+    trained: TrainedContextReader = read_trained_context,
 ) -> Catalog:
     """Scan every managed engine. ``active`` is the (engine, model) currently serving, if any."""
     active_engine, active_model = active
@@ -230,7 +328,7 @@ async def build_catalog(
             engines[name] = ()
         elif name == LLAMA_ENGINE:
             loaded = active_model if active_engine == name else None
-            engines[name] = scan_llama_cpp(config.paths, loaded)
+            engines[name] = scan_llama_cpp(config.paths, loaded, trained)
         elif name == SPLASH_ENGINE:
             status = await fetch_splash_status(session, f"http://127.0.0.1:{engine.port}")
             loaded = active_model if active_engine == name else status.model

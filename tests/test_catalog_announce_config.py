@@ -29,6 +29,7 @@ from tests.support import (
     SECOND_MODEL,
     make_config,
     running_node,
+    supplied_trained_context,
     write_catalog,
 )
 
@@ -38,7 +39,10 @@ REPO_NODE_TOML = Path(__file__).resolve().parents[1] / "node.toml"
 def test_llama_preset_reports_the_full_slot_count_and_weights(tmp_path: Path) -> None:
     paths = write_catalog(tmp_path)
 
-    models = {m.id: m for m in scan_llama_cpp(paths, loaded_model=DEFAULT_MODEL)}
+    models = {
+        m.id: m
+        for m in scan_llama_cpp(paths, loaded_model=DEFAULT_MODEL, trained=supplied_trained_context)
+    }
 
     assert models[DEFAULT_MODEL].parallel == 8
     assert models[DEFAULT_MODEL].context_window == 32768
@@ -55,19 +59,33 @@ def test_missing_models_ini_is_an_empty_catalog(tmp_path: Path) -> None:
     paths = write_catalog(tmp_path)
     paths.models_ini.unlink()
 
-    assert scan_llama_cpp(paths, loaded_model=None) == ()
+    assert scan_llama_cpp(paths, loaded_model=None, trained=supplied_trained_context) == ()
 
 
 def test_revision_tracks_contents_but_not_load_state(tmp_path: Path) -> None:
     paths = write_catalog(tmp_path)
-    hot = Catalog({"llama-cpp": scan_llama_cpp(paths, loaded_model=DEFAULT_MODEL)})
-    cold = Catalog({"llama-cpp": scan_llama_cpp(paths, loaded_model=None)})
+    hot = Catalog(
+        {
+            "llama-cpp": scan_llama_cpp(
+                paths, loaded_model=DEFAULT_MODEL, trained=supplied_trained_context
+            )
+        }
+    )
+    cold = Catalog(
+        {"llama-cpp": scan_llama_cpp(paths, loaded_model=None, trained=supplied_trained_context)}
+    )
 
     paths.models_ini.write_text(
         paths.models_ini.read_text(encoding="utf-8").replace("np = 8", "np = 4"),
         encoding="utf-8",
     )
-    changed = Catalog({"llama-cpp": scan_llama_cpp(paths, loaded_model=DEFAULT_MODEL)})
+    changed = Catalog(
+        {
+            "llama-cpp": scan_llama_cpp(
+                paths, loaded_model=DEFAULT_MODEL, trained=supplied_trained_context
+            )
+        }
+    )
 
     assert hot.revision() == cold.revision()
     assert changed.revision() != hot.revision()
@@ -221,11 +239,13 @@ def test_models_ini_sections_below_one_are_skipped(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    models = scan_llama_cpp(paths, loaded_model=None)
+    models = scan_llama_cpp(paths, loaded_model=None, trained=supplied_trained_context)
 
-    assert [m.id for m in models] == ["plain"]
-    assert models[0].context_window == 4096
-    assert models[0].parallel == 1
+    # A zero or missing window uses the trained per-slot window times the slot count; a slot count
+    # below one skips the section.
+    assert [m.id for m in models] == ["zero-ctx", "plain"]
+    assert [m.context_window for m in models] == [131072, 131072]
+    assert [m.parallel for m in models] == [1, 1]
 
 
 def test_splash_is_probed_on_loopback_when_its_listen_names_another_host(tmp_path: Path) -> None:
@@ -283,7 +303,7 @@ def test_an_unreadable_model_path_counts_as_absent_and_other_models_still_scan(
             + f"\n[blocked]\nmodel = {locked / 'blocked.gguf'}\n",
             encoding="utf-8",
         )
-        models = scan_llama_cpp(paths, loaded_model=None)
+        models = scan_llama_cpp(paths, loaded_model=None, trained=supplied_trained_context)
     finally:
         locked.chmod(0o755)
 
