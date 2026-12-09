@@ -1,6 +1,8 @@
 """Process fake for engine children. Stands in for llama-server and splash in tests.
 
 It is a stdlib HTTP server with the endpoint shapes the node reads. It never loads a model.
+Slot state is in memory: lab chats mark the slot named by ``id_slot`` while they work, and
+``POST /control/processing`` lets a test put a foreign request on chosen slots.
 """
 
 from __future__ import annotations
@@ -17,6 +19,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 SLOW_FOREVER_S = 3600.0
+CHAT_PATH = "/v1/chat/completions"
+
+
+class SlotState:
+    """Slots that are processing: lab chats (``lab``) and test-controlled foreign work."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.lab: set[int] = set()
+        self.foreign: set[int] = set()
+
+    def processing(self) -> set[int]:
+        with self.lock:
+            return self.lab | self.foreign
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -34,6 +50,9 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--ignore-term", action="store_true")
     parser.add_argument("--exit-after", type=float, default=None)
     parser.add_argument("--crash-once-file", default=None)
+    parser.add_argument("--chat-queue", type=float, default=0.0)
+    parser.add_argument("--chat-work", type=float, default=0.0)
+    parser.add_argument("--chat-body-delay", type=float, default=0.0)
     return parser.parse_args(argv)
 
 
@@ -60,7 +79,9 @@ def _spawn_grandchild(path: str, serve_port: int | None) -> None:
         handle.write(str(child.pid))
 
 
-def _make_handler(args: argparse.Namespace, started: float) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    args: argparse.Namespace, started: float, slots: SlotState
+) -> type[BaseHTTPRequestHandler]:
     never_ready = args.slow_model is not None and args.model == args.slow_model
 
     def is_ready() -> bool:
@@ -69,16 +90,20 @@ def _make_handler(args: argparse.Namespace, started: float) -> type[BaseHTTPRequ
         return bool(time.monotonic() - started >= args.ready_after)
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *params: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *params: Any) -> None:
             return
 
-        def _reply(self, code: int, body: Any) -> None:
+        def _send(self, code: int, body: Any) -> None:
             data = json.dumps(body).encode()
+            self._headers(code, len(data))
+            self.wfile.write(data)
+
+        def _headers(self, code: int, length: int) -> None:
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Length", str(length))
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.flush()
 
         def _echo(self) -> dict[str, Any]:
             return {
@@ -91,21 +116,46 @@ def _make_handler(args: argparse.Namespace, started: float) -> type[BaseHTTPRequ
             path = self.path.split("?", 1)[0]
             if path == args.ready_path:
                 ready = is_ready()
-                self._reply(200 if ready else 503, {"status": "ok" if ready else "loading"})
+                self._send(200 if ready else 503, {"status": "ok" if ready else "loading"})
             elif path == "/status":
-                self._reply(200, {"model": args.status_model})
+                self._send(200, {"model": args.status_model})
             elif path == "/slots":
-                slots = [{"id": i, "is_processing": i < args.busy} for i in range(args.slots)]
-                self._reply(200, slots)
+                processing = slots.processing() | set(range(args.busy))
+                listing = [{"id": i, "is_processing": i in processing} for i in range(args.slots)]
+                self._send(200, listing)
             elif path == "/props":
-                self._reply(200, {**self._echo(), "total_slots": args.slots})
+                self._send(200, {**self._echo(), "total_slots": args.slots})
             else:
-                self._reply(404, {"error": {"code": "not_found", "message": path}})
+                self._send(404, {"error": {"code": "not_found", "message": path}})
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length).decode(errors="replace")
-            self._reply(200, {**self._echo(), "body": body})
+            raw = self.rfile.read(length).decode(errors="replace")
+            path = self.path.split("?", 1)[0]
+            if path == "/control/processing":
+                slots.foreign = set(json.loads(raw).get("slots", []))
+                self._send(200, {"foreign": sorted(slots.foreign)})
+            elif path == CHAT_PATH:
+                self._chat(raw)
+            else:
+                self._send(200, {**self._echo(), "body": raw})
+
+        def _chat(self, raw: str) -> None:
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = {}
+            slot = body.get("id_slot", 0) if isinstance(body, dict) else 0
+            time.sleep(args.chat_queue)
+            with slots.lock:
+                slots.lab.add(slot)
+            time.sleep(args.chat_work)
+            with slots.lock:
+                slots.lab.discard(slot)
+            data = json.dumps({**self._echo(), "body": raw, "slot": slot}).encode()
+            self._headers(200, len(data))
+            time.sleep(args.chat_body_delay)
+            self.wfile.write(data)
 
     return Handler
 
@@ -123,7 +173,8 @@ def main(argv: list[str] | None = None) -> None:
         _spawn_grandchild(args.grandchild_pid_file, serve_port=None)
     _schedule_exit(args)
     started = time.monotonic()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), _make_handler(args, started))
+    handler = _make_handler(args, started, SlotState())
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     server.serve_forever()
 

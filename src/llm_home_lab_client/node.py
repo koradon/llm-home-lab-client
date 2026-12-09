@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable, Coroutine
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
@@ -26,6 +26,18 @@ from llm_home_lab_client.telemetry import HostTelemetry
 LOG = logging.getLogger(__name__)
 LOCAL_BASE = "http://127.0.0.1:{port}"
 ChangeCallback = Callable[[str], Coroutine[Any, Any, None]]
+
+
+@dataclass(eq=False)
+class SlotLink:
+    """In-memory link from one lab chat request to the engine slot it was pinned to.
+
+    ``seen`` becomes True once a telemetry sample shows that slot processing. Only linked slots
+    that are processing are lab; the link is never persisted.
+    """
+
+    slot_id: int
+    seen: bool = False
 
 
 class NodeError(Exception):
@@ -96,7 +108,7 @@ class NodeService:
         self._stage: str | None = None
         self._stage_started = 0.0
         self._lab_in_flight = 0
-        self._lab_streaming = 0
+        self._links: list[SlotLink] = []
         self._foreign_in_flight = 0
         self._engine_slots: int | None = None
         self._memory_pressure = "normal"
@@ -218,9 +230,7 @@ class NodeService:
         self._state = "draining"
         self._set_stage("drain")
         self._spawn(
-            self._transition(
-                engine, target, float(drain), float(warm), holder=holder, ttl_s=ttl
-            )
+            self._transition(engine, target, float(drain), float(warm), holder=holder, ttl_s=ttl)
         )
         return 202, self.status()
 
@@ -257,17 +267,34 @@ class NodeService:
             self._lab_in_flight += 1
         return self._config.managed_engine(engine).port
 
-    def end_request(self, occupies_slot: bool) -> None:
+    def end_request(self, occupies_slot: bool, link: SlotLink | None = None) -> None:
         if occupies_slot:
             self._lab_in_flight -= 1
+        if link is not None and link in self._links:
+            self._links.remove(link)
 
-    def begin_stream(self, occupies_slot: bool) -> None:
-        if occupies_slot:
-            self._lab_streaming += 1
+    async def link_slot(self) -> SlotLink | None:
+        """Pick a free slot from the engine's latest slot list and link one lab chat to it.
 
-    def end_stream(self, occupies_slot: bool) -> None:
-        if occupies_slot:
-            self._lab_streaming -= 1
+        Returns None when no slot can be read or none is free. The request then goes unpinned.
+        """
+        engine = self._engine
+        if engine is None or not self._child_running():
+            return None
+        port = self._config.managed_engine(engine).port
+        slots = await fetch_json(self._session, f"{LOCAL_BASE.format(port=port)}/slots")
+        if not isinstance(slots, list):
+            return None
+        taken = {link.slot_id for link in self._links}
+        for slot in slots:
+            if not isinstance(slot, dict) or slot.get("is_processing"):
+                continue
+            slot_id = slot.get("id")
+            if isinstance(slot_id, int) and slot_id not in taken:
+                link = SlotLink(slot_id=slot_id)
+                self._links.append(link)
+                return link
+        return None
 
     # ----- passive telemetry -----------------------------------------------------------
 
@@ -287,8 +314,28 @@ class NodeService:
             self._foreign_in_flight = 0
             return
         self._engine_slots = len(slots)
-        busy = sum(1 for slot in slots if isinstance(slot, dict) and slot.get("is_processing"))
-        self._foreign_in_flight = max(0, busy - self._lab_streaming)
+        processing = {
+            slot["id"]
+            for slot in slots
+            if isinstance(slot, dict)
+            and slot.get("is_processing")
+            and isinstance(slot.get("id"), int)
+        }
+        self._update_links(processing)
+        linked = {link.slot_id for link in self._links if link.seen}
+        self._foreign_in_flight = len(processing - linked)
+
+    def _update_links(self, processing: set[int]) -> None:
+        """A link is live from the first sample that shows its slot processing, until it goes idle.
+
+        A slot freed by a lab request is not linked any more, so a foreign request that takes it
+        later is counted as foreign, even while the lab relay is still open.
+        """
+        for link in list(self._links):
+            if link.slot_id in processing:
+                link.seen = True
+            elif link.seen:
+                self._links.remove(link)
 
     # ----- lifecycle -------------------------------------------------------------------
 
@@ -480,6 +527,7 @@ class NodeService:
         self._model = None
         self._engine_slots = None
         self._foreign_in_flight = 0
+        self._links.clear()
         if child is None:
             return
         self._set_stage("unload")

@@ -8,6 +8,7 @@ forwarded to the active engine on 127.0.0.1 with ``Host`` rewritten to ``127.0.0
 from __future__ import annotations
 
 import hmac
+import json
 from typing import Any
 
 import aiohttp
@@ -15,7 +16,7 @@ from aiohttp import web
 from jsonschema import ValidationError
 
 from llm_home_lab_client.contract import validate_request_body
-from llm_home_lab_client.node import NodeError, NodeService, error_body
+from llm_home_lab_client.node import NodeError, NodeService, SlotLink, error_body
 
 CHAT_PATH = "/v1/chat/completions"
 PASSTHROUGH_ROUTES: tuple[tuple[str, str], ...] = (
@@ -167,24 +168,44 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
     if (denied := _denied(request)) is not None:
         return denied
     node = _node(request)
-    occupies_slot = request.path == CHAT_PATH
+    is_lab_chat = request.method == "POST" and request.path == CHAT_PATH
     try:
-        port = node.begin_request(occupies_slot)
+        port = node.begin_request(is_lab_chat)
     except NodeError as exc:
         return _node_error(exc)
+    link: SlotLink | None = None
     try:
-        return await _forward(request, node, port, occupies_slot)
+        payload = await request.read()
+        if is_lab_chat:
+            payload, link = await _pin_to_free_slot(node, payload)
+        return await _forward(request, port, payload)
     finally:
-        node.end_request(occupies_slot)
+        node.end_request(is_lab_chat, link)
 
 
-async def _forward(
-    request: web.Request, node: NodeService, port: int, occupies_slot: bool
-) -> web.StreamResponse:
+async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, SlotLink | None]:
+    """Set ``id_slot`` on a lab chat body to a free slot. Other fields are left as they were.
+
+    A body that is not a JSON object, or a node with no free slot, is forwarded unchanged and
+    gets no link.
+    """
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return payload, None
+    if not isinstance(body, dict):
+        return payload, None
+    link = await node.link_slot()
+    if link is None:
+        return payload, None
+    body["id_slot"] = link.slot_id
+    return json.dumps(body).encode(), link
+
+
+async def _forward(request: web.Request, port: int, payload: bytes) -> web.StreamResponse:
     session: aiohttp.ClientSession = request.app[UPSTREAM_KEY]
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
     headers["Host"] = UPSTREAM_HOST
-    payload = await request.read()
     url = f"http://{UPSTREAM_HOST}:{port}{request.raw_path}"
     try:
         upstream = await session.request(
@@ -192,17 +213,13 @@ async def _forward(
         )
     except aiohttp.ClientError as exc:
         return web.json_response(error_body("engine_unreachable", str(exc)), status=502)
-    node.begin_stream(occupies_slot)
-    try:
-        async with upstream:
-            reply = web.StreamResponse(status=upstream.status, reason=upstream.reason)
-            for key, value in upstream.headers.items():
-                if key.lower() not in HOP_BY_HOP:
-                    reply.headers[key] = value
-            await reply.prepare(request)
-            async for chunk in upstream.content.iter_any():
-                await reply.write(chunk)
-            await reply.write_eof()
-            return reply
-    finally:
-        node.end_stream(occupies_slot)
+    async with upstream:
+        reply = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+        for key, value in upstream.headers.items():
+            if key.lower() not in HOP_BY_HOP:
+                reply.headers[key] = value
+        await reply.prepare(request)
+        async for chunk in upstream.content.iter_any():
+            await reply.write(chunk)
+        await reply.write_eof()
+        return reply

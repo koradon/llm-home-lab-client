@@ -263,32 +263,6 @@ def test_engine_crash_is_marked_and_the_default_restarts_after_backoff(tmp_path:
     assert active_model == DEFAULT_MODEL
 
 
-def test_passive_telemetry_reports_foreign_load_apart_from_lab_requests(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        config = make_config(tmp_path, llama_extra=("--busy", "3"))
-        async with running_node(config) as node:
-            await node.sample_telemetry()
-            before = node.status()
-            node.begin_request(True)
-            await node.sample_telemetry()
-            admitted = node.status()
-            node.begin_stream(True)
-            await node.sample_telemetry()
-            streaming = node.status()
-            node.end_stream(True)
-            node.end_request(True)
-            return before, admitted, streaming
-
-    before, admitted, streaming = asyncio.run(scenario())
-
-    assert before["engine_total_slots"] == 8
-    assert before["foreign_in_flight"] == 3
-    assert before["external_load"] is True
-    assert admitted["lab_in_flight"] == 1
-    assert admitted["foreign_in_flight"] == 3
-    assert streaming["foreign_in_flight"] == 2
-
-
 def test_non_slot_requests_are_not_counted_as_lab_load(tmp_path: Path) -> None:
     async def scenario() -> dict[str, Any]:
         config = make_config(tmp_path, llama_extra=("--busy", "3"))
@@ -374,9 +348,7 @@ def _switch_back_trigger(node: NodeService, clock: FakeClock) -> None:
     _switch(node, DEFAULT_MODEL)
 
 
-@pytest.mark.parametrize(
-    "trigger", [_release_trigger, _expiry_trigger, _switch_back_trigger]
-)
+@pytest.mark.parametrize("trigger", [_release_trigger, _expiry_trigger, _switch_back_trigger])
 def test_a_failed_drain_never_leaves_a_non_default_model_ready(
     tmp_path: Path, trigger: Callable[[NodeService, FakeClock], None]
 ) -> None:

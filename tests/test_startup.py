@@ -94,10 +94,12 @@ async def _node_status_until(base: str, state: str, timeout_s: float = 10.0) -> 
 
 
 async def _node_status(base: str) -> dict[str, Any]:
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f"{base}/v1/node/status", headers=AUTH) as resp:
-            body: dict[str, Any] = await resp.json()
-            return body
+    async with (
+        aiohttp.ClientSession() as session,
+        session.get(f"{base}/v1/node/status", headers=AUTH) as resp,
+    ):
+        body: dict[str, Any] = await resp.json()
+        return body
 
 
 def test_the_default_engine_waits_for_the_brew_update_to_finish(
@@ -181,9 +183,8 @@ def test_an_unreadable_models_ini_keeps_the_supervisor_up_without_an_engine(
 
         async with _supervisor(config) as base:
             status = await _node_status_until(base, "error")
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"{base}/health") as resp:
-                    return status, resp.status
+            async with aiohttp.ClientSession() as session, session.get(f"{base}/health") as resp:
+                return status, resp.status
 
     status, health = asyncio.run(scenario())
 

@@ -1,0 +1,146 @@
+"""Lab chats are linked to the engine slot they are pinned to; foreign_in_flight counts the rest."""
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from llm_home_lab_client.contract import load_contract
+from llm_home_lab_client.node import NodeService
+from llm_home_lab_client.proxy import create_app
+from tests.support import make_config, running_node
+
+DOCUMENT = load_contract()
+TOKEN = "slot-link-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+CHAT = {"messages": [{"role": "user", "content": "hello"}]}
+
+
+async def _set_foreign(port: int, slots: list[int]) -> None:
+    async with aiohttp.ClientSession() as session:
+        url = f"http://127.0.0.1:{port}/control/processing"
+        async with session.post(url, json={"slots": slots}) as resp:
+            assert resp.status == 200
+
+
+def _engine_port(node: NodeService) -> int:
+    return node._config.engines["llama-cpp"].port
+
+
+async def _start_chat(
+    client: TestClient[web.Request, web.Application], body: dict[str, Any]
+) -> asyncio.Future[Any]:
+    return asyncio.ensure_future(client.post("/v1/chat/completions", json=body, headers=AUTH))
+
+
+def test_non_streamed_lab_chat_holds_its_slot_and_is_not_foreign(tmp_path: Path) -> None:
+    config = make_config(tmp_path, llama_extra=("--chat-work", "1.5"))
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        async with running_node(config) as node:
+            app = create_app(node, DOCUMENT, TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                chat = await _start_chat(client, CHAT)
+                await asyncio.sleep(0.4)
+                await node.sample_telemetry()
+                status = node.status()
+                resp = await chat
+                echoed: dict[str, Any] = await resp.json()
+        return status, echoed
+
+    status, echoed = asyncio.run(scenario())
+
+    assert status["lab_in_flight"] == 1
+    assert status["foreign_in_flight"] == 0
+    assert status["external_load"] is False
+    assert echoed["slot"] == 0
+
+
+def test_relay_after_the_slot_is_free_does_not_hide_a_new_foreign_slot(tmp_path: Path) -> None:
+    config = make_config(tmp_path, llama_extra=("--chat-work", "1.0", "--chat-body-delay", "3.0"))
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(config) as node:
+            app = create_app(node, DOCUMENT, TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                chat = await _start_chat(client, CHAT)
+                await asyncio.sleep(0.4)
+                await node.sample_telemetry()
+                await asyncio.sleep(1.2)
+                await node.sample_telemetry()
+                await _set_foreign(_engine_port(node), [0])
+                await node.sample_telemetry()
+                status = node.status()
+                await _set_foreign(_engine_port(node), [])
+                resp = await chat
+                await resp.read()
+        return status
+
+    status = asyncio.run(scenario())
+
+    assert status["lab_in_flight"] == 1
+    assert status["foreign_in_flight"] == 1
+    assert status["external_load"] is True
+
+
+def test_queued_lab_request_holds_no_slot_and_does_not_reduce_the_count(tmp_path: Path) -> None:
+    config = make_config(tmp_path, llama_extra=("--chat-queue", "1.5", "--chat-work", "0.5"))
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(config) as node:
+            app = create_app(node, DOCUMENT, TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                chat = await _start_chat(client, CHAT)
+                await asyncio.sleep(0.3)
+                await _set_foreign(_engine_port(node), [1])
+                await node.sample_telemetry()
+                status = node.status()
+                await _set_foreign(_engine_port(node), [])
+                resp = await chat
+                await resp.read()
+        return status
+
+    status = asyncio.run(scenario())
+
+    assert status["lab_in_flight"] == 1
+    assert status["foreign_in_flight"] == 1
+    assert status["external_load"] is True
+
+
+def test_lab_chat_body_carries_id_slot_and_other_fields_are_unchanged(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    body = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0.2, "max_tokens": 16}
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(config) as node:
+            app = create_app(node, DOCUMENT, TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post("/v1/chat/completions", json=body, headers=AUTH)
+                echoed: dict[str, Any] = await resp.json()
+        return echoed
+
+    echoed = asyncio.run(scenario())
+    forwarded = json.loads(echoed["body"])
+
+    assert forwarded == {**body, "id_slot": 0}
+    assert echoed["slot"] == 0
+
+
+def test_non_chat_passthrough_body_gets_no_id_slot(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(config) as node:
+            app = create_app(node, DOCUMENT, TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post("/tokenize", json={"content": "hi"}, headers=AUTH)
+                echoed: dict[str, Any] = await resp.json()
+        return echoed
+
+    echoed = asyncio.run(scenario())
+
+    assert json.loads(echoed["body"]) == {"content": "hi"}

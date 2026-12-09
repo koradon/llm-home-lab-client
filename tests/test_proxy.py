@@ -92,7 +92,7 @@ def test_chat_completions_are_forwarded_unchanged(tmp_path: Path) -> None:
     status, body = asyncio.run(_with_client(tmp_path, scenario))
 
     assert status == 200
-    assert json.loads(body["body"]) == payload
+    assert json.loads(body["body"]) == {**payload, "id_slot": 0}
 
 
 def test_switch_with_an_invalid_body_is_refused_with_400(tmp_path: Path) -> None:
@@ -198,6 +198,7 @@ def test_an_engine_that_drops_mid_stream_gets_no_second_status(tmp_path: Path) -
         reply = web.StreamResponse(status=200, headers={"Content-Length": "100"})
         await reply.prepare(request)
         await reply.write(b"x" * 10)
+        assert request.transport is not None
         request.transport.close()
         return reply
 
