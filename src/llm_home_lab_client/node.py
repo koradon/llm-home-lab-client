@@ -348,7 +348,8 @@ class NodeService:
         processing = {slot_id for slot_id, slot in slots_by_id.items() if slot.get("is_processing")}
         self._update_links(sampled, slots_by_id)
         linked = {link.slot_id for link in self._links if link.task_id is not None}
-        self._foreign_in_flight = len(processing - linked)
+        created_during_fetch = {link.slot_id for link in self._links if link not in sampled}
+        self._foreign_in_flight = len(processing - linked - created_during_fetch)
 
     def _update_links(
         self, sampled: list[SlotLink], slots_by_id: dict[int, dict[str, Any]]
@@ -516,7 +517,6 @@ class NodeService:
             finally:
                 if self._revert_token is token:
                     self._revert_token = None
-                self._rearm_holder_after_failure()
                 self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
@@ -580,6 +580,7 @@ class NodeService:
         LOG.error("stopping the engine failed: %s", exc)
         self._last_error = str(exc)
         self._state = "error"
+        self._rearm_holder_after_failure()
 
     async def _start_locked(self, engine_name: str, model: Model, warm_s: float) -> None:
         engine = self._config.managed_engine(engine_name)
@@ -631,11 +632,11 @@ class NodeService:
         except ProcessError as exc:
             self._stop_failed(exc)
             return
-        self._clear_holder()
         self._last_error = reason
         default = self._default_pair()
         model = self._catalog.find(*default)
         if model is None or failed == default:
+            self._clear_holder()
             self._state = "error"
             return
         try:
@@ -643,12 +644,17 @@ class NodeService:
                 default[0], model, float(self._config.policy.cold_warmup_timeout_s)
             )
         except ProcessError as exc:
-            with contextlib.suppress(ProcessError):
+            try:
                 await self._stop_child_locked()
+            except ProcessError as stop_exc:
+                self._stop_failed(stop_exc)
+                return
+            self._clear_holder()
             self._state = "error"
             self._last_error = f"{reason}; default revert failed: {exc}"
             LOG.error(self._last_error)
             return
+        self._clear_holder()
         self._state = "ready"
 
     # ----- internals: crash supervision ------------------------------------------------
@@ -664,14 +670,17 @@ class NodeService:
         async with self._lock:
             if generation != self._generation:
                 return
-            with contextlib.suppress(ProcessError):
-                await child.cleanup_group()
             LOG.error("engine process exited with code %s", code)
             self._generation += 1
             expected = self._generation
             self._clear_engine_locked()
             self._state = "error"
             self._last_error = f"engine exited with code {code}"
+            try:
+                await child.cleanup_group()
+            except ProcessError as exc:
+                self._child = child
+                self._stop_failed(exc)
         await asyncio.sleep(self._backoff.next_delay())
         async with self._lock:
             if expected != self._generation or self._state != "error":
@@ -679,7 +688,12 @@ class NodeService:
             engine, model_id = self._default_pair()
             model = self._catalog.find(engine, model_id)
             if model is None:
-                self._clear_holder()
+                try:
+                    await self._stop_child_locked()
+                except ProcessError as exc:
+                    self._stop_failed(exc)
+                else:
+                    self._clear_holder()
             else:
                 await self._activate_locked(
                     engine, model, float(self._config.policy.cold_warmup_timeout_s)

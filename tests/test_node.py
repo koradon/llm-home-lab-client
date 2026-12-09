@@ -836,8 +836,15 @@ def test_a_failed_stop_rearms_the_holder_ttl_and_its_expiry_retries_the_default(
 
 
 def test_a_switch_drain_timeout_during_a_queued_revert_leaves_one_revert_and_no_stale_holder(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    original_schedule = NodeService._schedule_revert
+    scheduled: list[int] = []
+
+    def counting_schedule(self: NodeService) -> None:
+        scheduled.append(1)
+        original_schedule(self)
+
     async def scenario() -> tuple[dict[str, Any], dict[str, Any], FakeClock]:
         clock = FakeClock()
         async with running_node(make_config(tmp_path), clock=clock) as node:
@@ -846,6 +853,7 @@ def test_a_switch_drain_timeout_during_a_queued_revert_leaves_one_revert_and_no_
             node.begin_request(occupies_slot=True)
             _switch(node, DEFAULT_MODEL, drain_timeout_s=1)
             await _wait_for(lambda: node.state == "draining")
+            monkeypatch.setattr(NodeService, "_schedule_revert", counting_schedule)
             node.release(holder=HOLDER, force=False)
             await asyncio.sleep(1.5)
             node.end_request(occupies_slot=True)
@@ -857,6 +865,7 @@ def test_a_switch_drain_timeout_during_a_queued_revert_leaves_one_revert_and_no_
 
     after_revert, later, clock = asyncio.run(scenario())
 
+    assert len(scheduled) == 1
     assert after_revert["active_model"] == DEFAULT_MODEL
     assert after_revert["holder"] is None
     assert later["active_model"] == SECOND_MODEL

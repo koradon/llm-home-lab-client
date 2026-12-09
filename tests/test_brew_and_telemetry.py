@@ -2,7 +2,7 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
-from llm_home_lab_client.brew import BREW_UPDATE_ARGV, run_brew_update
+from llm_home_lab_client.brew import run_brew_update
 from llm_home_lab_client.process import CommandResult, CommandRunner
 from llm_home_lab_client.telemetry import (
     HostTelemetry,
@@ -30,7 +30,7 @@ def test_brew_update_runs_bounded_and_reports_ok() -> None:
     outcome = asyncio.run(run_brew_update(120.0, runner=runner))
 
     assert outcome == "ok"
-    assert calls == [(BREW_UPDATE_ARGV, 120.0)]
+    assert calls == [(("sh", "-c", "brew update && brew upgrade"), 120.0)]
 
 
 def test_brew_update_reports_failure_without_raising() -> None:
