@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -147,6 +148,46 @@ def _resolve_weights(model_path: Path, gguf_cache: Path) -> Path | None:
     return None
 
 
+def _resolve_hf_repo_gguf(hf_repo: str, hf_cache: Path) -> Path | None:
+    repo_id = hf_repo.strip().split(":", 1)[0].strip()
+    if "/" not in repo_id:
+        return None
+    repo_dir = hf_cache / f"models--{repo_id.replace('/', '--')}"
+    snapshots = repo_dir / "snapshots"
+    if not _checked(Path.is_dir, snapshots):
+        return None
+    candidates = [
+        path
+        for path in _listing(snapshots, "*/*.gguf")
+        if _checked(Path.is_file, path) and "mmproj" not in path.name.lower()
+    ]
+    if not candidates:
+        candidates = [
+            path for path in _listing(snapshots, "*/*.gguf") if _checked(Path.is_file, path)
+        ]
+    if not candidates:
+        return None
+    return max(candidates, key=_file_size)
+
+
+def _strip_models_ini_preamble(raw: str) -> str:
+    """Drop llama-server's top-level ``version = 1`` header lines before the first section.
+
+    Non-comment lines without ``=`` stay intact so malformed files still fail to parse.
+    """
+    lines = raw.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("["):
+            return "".join(lines[index:])
+        if "=" in stripped:
+            continue
+        return raw
+    return raw
+
+
 def _read_gguf_string(handle: BinaryIO) -> str:
     (length,) = struct.unpack("<Q", handle.read(8))
     if length > GGUF_MAX_STRING:
@@ -234,7 +275,8 @@ def scan_llama_cpp(
         return ()
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read(paths.models_ini, encoding="utf-8")
+        raw_text = paths.models_ini.read_text(encoding="utf-8")
+        parser.read_string(_strip_models_ini_preamble(raw_text))
     except (configparser.Error, OSError, ValueError) as exc:
         LOG.error("models.ini is unreadable; no llama.cpp models are offered: %s", exc)
         return ()
@@ -246,10 +288,23 @@ def scan_llama_cpp(
             continue
         section_spec = parser[section]
         raw_model = _option(section_spec, defaults, "model")
-        if raw_model is None:
+        raw_url = _option(section_spec, defaults, "model-url")
+        raw_hf = _option(section_spec, defaults, "hf-repo")
+        weights: Path | None = None
+        if raw_model is not None:
+            model_path = Path(raw_model).expanduser()
+            weights = _resolve_weights(model_path, paths.gguf_cache)
+        elif raw_url is not None:
+            filename = Path(urlparse(raw_url.strip()).path).name
+            if not filename:
+                continue
+            model_path = paths.gguf_cache / filename
+            weights = _resolve_weights(model_path, paths.gguf_cache)
+        elif raw_hf is not None:
+            weights = _resolve_hf_repo_gguf(raw_hf, paths.hf_cache)
+            model_path = weights if weights is not None else Path(raw_hf.strip())
+        else:
             continue
-        model_path = Path(raw_model).expanduser()
-        weights = _resolve_weights(model_path, paths.gguf_cache)
         size_gb = round(_file_size(weights) / GIB, 2) if weights is not None else 0.0
         try:
             raw_parallel = _option(section_spec, defaults, "np", "parallel")

@@ -21,7 +21,7 @@ from llm_home_lab_client.catalog import (
     scan_llama_cpp,
     scan_splash,
 )
-from llm_home_lab_client.config import EngineConfig, load_config
+from llm_home_lab_client.config import EngineConfig, Paths, load_config
 from llm_home_lab_client.contract import load_contract, validate_request_body
 from tests.support import (
     DEFAULT_MODEL,
@@ -338,3 +338,79 @@ def test_the_node_starts_when_a_model_path_is_unreadable(tmp_path: Path) -> None
 
     assert state == "ready"
     assert active == DEFAULT_MODEL
+
+
+def test_models_ini_with_version_header_hf_repo_and_model_url_scans_real_presets(
+    tmp_path: Path,
+) -> None:
+    gguf_cache = tmp_path / "llama-cache"
+    gguf_cache.mkdir()
+    url_file = gguf_cache / "Hy-MT2-30B-A3B-Q4_K_M.gguf"
+    url_file.write_bytes(b"u" * 1024)
+    explicit_file = gguf_cache / "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf"
+    explicit_file.write_bytes(b"g" * 2048)
+
+    hf_cache = tmp_path / "hf-cache"
+    snap = hf_cache / "models--google--gemma-4-E4B-it-qat-q4_0-gguf" / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    hf_weights = snap / "gemma-4-e4b-qat-q4_0.gguf"
+    hf_weights.write_bytes(b"h" * 4096)
+    (snap / "mmproj-gemma-4-e4b.gguf").write_bytes(b"m" * 512)
+
+    ini = tmp_path / "models.ini"
+    ini.write_text(
+        "\n".join(
+            [
+                "# Real llama-server preset header",
+                "version = 1",
+                "",
+                "[gemma-4-e4b]",
+                "hf-repo = google/gemma-4-E4B-it-qat-q4_0-gguf",
+                "ctx-size = 1048576",
+                "parallel = 8",
+                "",
+                "[gemma-4-26B-A4B-it]",
+                f"model = {explicit_file}",
+                "parallel = 2",
+                "ctx-size = 524288",
+                "",
+                "[Hy-MT2-30B-A3B]",
+                "model-url = https://huggingface.co/org/repo/resolve/rev/Hy-MT2-30B-A3B-Q4_K_M.gguf",
+                "ctx-size = 8192",
+                "parallel = 4",
+                "",
+                "[missing-hf]",
+                "hf-repo = org/not-downloaded",
+                "ctx-size = 16384",
+                "parallel = 2",
+                "",
+                "[missing-url]",
+                "model-url = https://huggingface.co/org/repo/resolve/rev/absent.gguf",
+                "ctx-size = 16384",
+                "parallel = 2",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    paths = Paths(models_ini=ini, gguf_cache=gguf_cache, hf_cache=hf_cache)
+
+    models = scan_llama_cpp(paths, loaded_model="gemma-4-e4b", trained=supplied_trained_context)
+
+    by_id = {m.id: m for m in models}
+    assert set(by_id) == {
+        "gemma-4-e4b",
+        "gemma-4-26B-A4B-it",
+        "Hy-MT2-30B-A3B",
+        "missing-hf",
+        "missing-url",
+    }
+    assert by_id["gemma-4-e4b"].weights_present is True
+    assert by_id["gemma-4-e4b"].parallel == 8
+    assert by_id["gemma-4-e4b"].context_window == 1048576
+    assert by_id["gemma-4-e4b"].presence == "hot"
+    assert by_id["gemma-4-e4b"].model_path == str(hf_weights)
+    assert by_id["Hy-MT2-30B-A3B"].weights_present is True
+    assert by_id["Hy-MT2-30B-A3B"].model_path == str(url_file)
+    assert by_id["gemma-4-26B-A4B-it"].weights_present is True
+    assert by_id["missing-hf"].weights_present is False
+    assert by_id["missing-url"].weights_present is False
