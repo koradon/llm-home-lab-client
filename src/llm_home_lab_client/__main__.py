@@ -33,11 +33,10 @@ TELEMETRY_INTERVAL_S = 5.0
 WATCHDOG_INTERVAL_S = 1.0
 
 
-def read_token(env_name: str) -> str:
-    token = os.environ.get(env_name, "")
-    if not token:
-        raise SystemExit(f"environment variable {env_name} must hold the bearer token")
-    return token
+def read_token(env_name: str) -> str | None:
+    if not env_name:
+        return None
+    return os.environ.get(env_name) or None
 
 
 async def _every(interval_s: float, step: Callable[[], Awaitable[None]]) -> None:
@@ -52,7 +51,7 @@ async def _every(interval_s: float, step: Callable[[], Awaitable[None]]) -> None
 async def _announce(
     session: aiohttp.ClientSession,
     config: NodeConfig,
-    token: str,
+    token: str | None,
     revision: str,
     reason: str,
 ) -> None:
@@ -69,7 +68,9 @@ async def _brew_then_boot(node: NodeService, timeout_s: float) -> None:
     await node.boot()
 
 
-async def run(config: NodeConfig, token: str) -> None:
+async def run(config: NodeConfig, token: str | None) -> None:
+    if not token:
+        LOG.info("starting without bearer auth (no token configured)")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

@@ -51,11 +51,11 @@ DOCUMENT_KEY = web.AppKey("document", dict)
 UPSTREAM_KEY = web.AppKey("upstream", aiohttp.ClientSession)
 
 
-def create_app(node: NodeService, document: dict[str, Any], token: str) -> web.Application:
+def create_app(node: NodeService, document: dict[str, Any], token: str | None) -> web.Application:
     """Build the aiohttp application. ``document`` is the loaded contract used for validation."""
     app = web.Application(client_max_size=MAX_BODY_BYTES)
     app[NODE_KEY] = node
-    app[TOKEN_KEY] = token
+    app[TOKEN_KEY] = token or ""
     app[DOCUMENT_KEY] = document
     app.on_startup.append(_open_upstream)
     app.on_cleanup.append(_close_upstream)
@@ -86,10 +86,11 @@ def _node(request: web.Request) -> NodeService:
 
 
 def _denied(request: web.Request) -> web.Response | None:
+    expected = request.app[TOKEN_KEY]
+    if not expected:
+        return None
     scheme, _, presented = request.headers.get("Authorization", "").partition(" ")
-    if scheme.lower() == "bearer" and hmac.compare_digest(
-        presented.encode(), request.app[TOKEN_KEY].encode()
-    ):
+    if scheme.lower() == "bearer" and hmac.compare_digest(presented.encode(), expected.encode()):
         return None
     return web.json_response(
         error_body("invalid_bearer", "missing or invalid bearer token"), status=403
