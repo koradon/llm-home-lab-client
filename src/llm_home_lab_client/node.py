@@ -257,10 +257,12 @@ class NodeService:
             return 204
         if self._holder != holder and not force:
             raise NodeError(403, "holder_mismatch", "holder does not match and force is not set")
-        self._clear_holder()
         if self._state == "ready" and self._serving(*self._default_pair()):
+            self._clear_holder()
             return 204
-        self._schedule_revert()
+        self._holder_expires = None
+        if self._state != "releasing":
+            self._schedule_revert()
         return 202
 
     def expire_holder(self) -> None:
@@ -268,8 +270,11 @@ class NodeService:
         if self._holder_expires is None or self._now() < self._holder_expires:
             return
         LOG.info("holder %s expired; returning to the default model", self._holder)
-        self._clear_holder()
-        if not (self._state == "ready" and self._serving(*self._default_pair())):
+        self._holder_expires = None
+        if self._state == "ready" and self._serving(*self._default_pair()):
+            self._clear_holder()
+            return
+        if self._state != "releasing":
             self._schedule_revert()
 
     # ----- proxy hooks -----------------------------------------------------------------
@@ -434,9 +439,11 @@ class NodeService:
         if not task.cancelled() and task.exception() is not None:
             LOG.error("node task failed", exc_info=task.exception())
 
-    def _schedule_revert(self, holder: str | None = None) -> None:
+    def _schedule_revert(self) -> None:
+        """Start one revert to the default. The holder stays set until the default is serving."""
         if self._child is None:
             self._generation += 1
+        self._holder_expires = None
         self._state = "releasing"
         engine, model_id = self._default_pair()
         model = self._catalog.find(engine, model_id)
@@ -451,8 +458,7 @@ class NodeService:
                 model,
                 float(self._config.policy.drain_timeout_s),
                 float(self._warm_timeout(model)),
-                holder=holder,
-                ttl_s=0,
+                clear_holder=True,
             )
         )
 
@@ -467,6 +473,7 @@ class NodeService:
         *,
         holder: str | None = None,
         ttl_s: int = 0,
+        clear_holder: bool = False,
     ) -> None:
         async with self._lock:
             if self._serving(engine, model.id):
@@ -475,6 +482,8 @@ class NodeService:
                 await self._switch_locked(engine, model, drain_s, warm_s)
             if holder is not None and self._holder == holder and self._state == "ready":
                 self._holder_expires = self._now() + timedelta(seconds=ttl_s)
+            if clear_holder and self._state == "ready" and self._serving(engine, model.id):
+                self._clear_holder()
             self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
@@ -499,7 +508,7 @@ class NodeService:
                 self._state = "ready"
             else:
                 self._state = "error"
-                self._schedule_revert(holder=self._holder)
+                self._schedule_revert()
             return
         await self._activate_locked(engine, model, warm_s)
 

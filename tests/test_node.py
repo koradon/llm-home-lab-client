@@ -375,6 +375,7 @@ def test_a_failed_drain_never_leaves_a_non_default_model_ready(
 
     assert stuck["ready"] is False
     assert stuck["active_model"] == SECOND_MODEL
+    assert stuck["holder"] == HOLDER
     assert status["active_model"] == DEFAULT_MODEL
     assert status["state"] == "ready"
     assert status["holder"] is None
@@ -674,3 +675,60 @@ def test_switch_from_error_during_backoff_cancels_default_restart_and_keeps_hold
     assert status["active_model"] == SECOND_MODEL
     assert status["holder"] == HOLDER
     assert status["holder_expires_at"] is not None
+
+
+def _drop_default_section(config: Any) -> None:
+    """Leave the default model out of models.ini, as if its section had been removed."""
+    gguf = config.paths.gguf_cache
+    config.paths.models_ini.write_text(
+        f"[{SECOND_MODEL}]\nmodel = {gguf / 'second.gguf'}\nnp = 2\nc = 8192\n", encoding="utf-8"
+    )
+
+
+def test_release_keeps_the_holder_until_the_non_default_child_has_stopped(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], str]:
+        clock = FakeClock()
+        async with running_node(config, clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            _drop_default_section(config)
+            await node.refresh_catalog(announce_change=False)
+            node.release(holder=HOLDER, force=False)
+            during = node.status()
+            await settle(node)
+            return during, node.status(), node.state
+
+    during, after, state = asyncio.run(scenario())
+
+    assert during["holder"] == HOLDER
+    assert after["holder"] is None
+    assert after["active_model"] is None
+    assert state == "error"
+
+
+def test_ttl_expiry_keeps_the_holder_until_the_non_default_child_has_stopped(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], str]:
+        clock = FakeClock()
+        async with running_node(config, clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            _drop_default_section(config)
+            await node.refresh_catalog(announce_change=False)
+            clock.advance(181)
+            during = node.status()
+            await settle(node)
+            return during, node.status(), node.state
+
+    during, after, state = asyncio.run(scenario())
+
+    assert during["holder"] == HOLDER
+    assert during["holder_expires_at"] is None
+    assert after["holder"] is None
+    assert after["active_model"] is None
+    assert state == "error"
