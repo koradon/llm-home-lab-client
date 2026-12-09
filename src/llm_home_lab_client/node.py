@@ -222,6 +222,8 @@ class NodeService:
             raise NodeError(412, "weights_missing", f"weights for {model!r} are not present")
         if self._holder is not None and self._holder != holder:
             raise NodeError(409, "held_by_other", f"node is held by {self._holder!r}")
+        if self._revert_token is not None:
+            raise NodeError(409, "transition_in_progress", "a revert to the default is pending")
         if self._state not in ("ready", "error") or self._lock.locked():
             raise NodeError(409, "transition_in_progress", "a transition is in progress")
 
@@ -530,6 +532,10 @@ class NodeService:
             await self._drain_locked(drain_s)
         except ProcessError as exc:
             LOG.warning("switch to %s/%s abandoned: %s", engine, model.id, exc)
+            if self._revert_token is not None and self._revert_token is not revert:
+                # Another revert owns the holder and will finish it; leave the holder alone.
+                self._state = "releasing"
+                return
             if self._serving(*self._default_pair()):
                 self._clear_holder()
                 self._state = "ready"

@@ -899,3 +899,33 @@ def test_a_failed_stop_keeps_the_holder_in_error_and_a_later_release_still_rever
     assert recovered["state"] == "ready"
     assert recovered["active_model"] == DEFAULT_MODEL
     assert recovered["holder"] is None
+
+
+def test_a_newer_switch_is_refused_while_a_revert_is_pending_and_no_holder_is_lost(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    config = replace(config, policy=replace(config.policy, drain_timeout_s=1))
+
+    async def scenario() -> tuple[int, dict[str, Any], dict[str, Any]]:
+        async with running_node(config, clock=FakeClock()) as node:
+            node.begin_request(True)
+            _switch(node, SECOND_MODEL, holder=HOLDER)
+            await asyncio.sleep(0.2)
+            node.release(holder=HOLDER, force=False)
+            during = node.status()
+            with pytest.raises(NodeError) as refused:
+                _switch(node, SECOND_MODEL, holder="newcomer")
+            code = refused.value.status
+            await asyncio.sleep(1.5)
+            node.end_request(True)
+            await settle(node)
+            return code, during, node.status()
+
+    code, during, final = asyncio.run(scenario())
+
+    assert during["holder"] == HOLDER
+    assert code == 409
+    assert final["active_model"] == DEFAULT_MODEL
+    assert final["state"] == "ready"
+    assert final["holder"] is None
