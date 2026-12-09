@@ -11,6 +11,7 @@ import configparser
 import hashlib
 import json
 import logging
+import os
 import struct
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
@@ -91,8 +92,12 @@ class Catalog:
     engines: Mapping[str, tuple[Model, ...]]
 
     def find(self, engine: str, model_id: str) -> Model | None:
-        for model in self.engines.get(engine, ()):
+        models = self.engines.get(engine, ())
+        for model in models:
             if model.id == model_id:
+                return model
+        for model in models:
+            if model_id in model.aliases:
                 return model
         return None
 
@@ -110,6 +115,47 @@ class Catalog:
 class SplashStatus:
     ready: bool
     model: str | None
+    maximum_context_tokens: int | None = None
+
+
+def _binary_available(command: tuple[str, ...]) -> bool:
+    if not command:
+        return False
+    executable = command[0]
+    if os.sep in executable or "/" in executable:
+        path = Path(executable)
+        return _checked(Path.is_file, path) and os.access(path, os.X_OK)
+    return True
+
+
+def _parse_context_size(raw: str) -> int | None:
+    text = raw.strip().upper()
+    if not text:
+        return None
+    multiplier = 1
+    if text.endswith("K"):
+        multiplier = 1024
+        text = text[:-1]
+    elif text.endswith("M"):
+        multiplier = 1024 * 1024
+        text = text[:-1]
+    if not text.isdigit():
+        return None
+    value = int(text) * multiplier
+    return value if value > 0 else None
+
+
+def _configured_splash_context(command: tuple[str, ...]) -> int:
+    for index, arg in enumerate(command):
+        if arg == "--max-context" and index + 1 < len(command):
+            parsed = _parse_context_size(command[index + 1])
+            if parsed is not None:
+                return parsed
+        elif arg.startswith("--max-context="):
+            parsed = _parse_context_size(arg.partition("=")[2])
+            if parsed is not None:
+                return parsed
+    return DEFAULT_CONTEXT_WINDOW
 
 
 def _flag(value: str) -> bool:
@@ -338,7 +384,13 @@ def scan_llama_cpp(
     return tuple(models)
 
 
-def scan_splash(hf_cache: Path, loaded_model: str | None) -> tuple[Model, ...]:
+def scan_splash(
+    hf_cache: Path,
+    loaded_model: str | None,
+    *,
+    default_context_window: int = DEFAULT_CONTEXT_WINDOW,
+    live_context_window: int | None = None,
+) -> tuple[Model, ...]:
     """List models in the Hugging Face cache (``models--org--name`` directories)."""
     if not _checked(Path.is_dir, hf_cache):
         return ()
@@ -357,13 +409,20 @@ def scan_splash(hf_cache: Path, loaded_model: str | None) -> tuple[Model, ...]:
             if _checked(Path.is_dir, blobs)
             else 0
         )
+        context_window = (
+            live_context_window
+            if model_id == loaded_model
+            and live_context_window is not None
+            and live_context_window > 0
+            else default_context_window
+        )
         models.append(
             Model(
                 id=model_id,
                 presence="hot" if model_id == loaded_model else "cold",
                 weights_present=bool(weights),
                 aliases=(),
-                context_window=DEFAULT_CONTEXT_WINDOW,
+                context_window=context_window,
                 parallel=1,
                 tool_calling=False,
                 estimated_ram_gb=round(size_bytes / GIB, 2),
@@ -381,7 +440,13 @@ async def fetch_splash_status(session: aiohttp.ClientSession, base_url: str) -> 
         return SplashStatus(ready=False, model=None)
     status = await fetch_json(session, f"{base_url}/status")
     model = status.get("model") if isinstance(status, dict) else None
-    return SplashStatus(ready=True, model=model if isinstance(model, str) else None)
+    raw_ctx = status.get("maximum_context_tokens") if isinstance(status, dict) else None
+    max_ctx = raw_ctx if type(raw_ctx) is int and raw_ctx > 0 else None
+    return SplashStatus(
+        ready=True,
+        model=model if isinstance(model, str) else None,
+        maximum_context_tokens=max_ctx,
+    )
 
 
 async def build_catalog(
@@ -400,9 +465,17 @@ async def build_catalog(
             loaded = active_model if active_engine == name else None
             engines[name] = scan_llama_cpp(config.paths, loaded, trained)
         elif name == SPLASH_ENGINE:
+            if not _binary_available(engine.command):
+                engines[name] = ()
+                continue
             status = await fetch_splash_status(session, f"http://127.0.0.1:{engine.port}")
             loaded = active_model if active_engine == name else status.model
-            engines[name] = scan_splash(config.paths.hf_cache, loaded)
+            engines[name] = scan_splash(
+                config.paths.hf_cache,
+                loaded,
+                default_context_window=_configured_splash_context(engine.command),
+                live_context_window=status.maximum_context_tokens,
+            )
         else:
             engines[name] = ()
     return Catalog(engines=engines)

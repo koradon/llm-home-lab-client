@@ -414,3 +414,92 @@ def test_models_ini_with_version_header_hf_repo_and_model_url_scans_real_presets
     assert by_id["gemma-4-26B-A4B-it"].weights_present is True
     assert by_id["missing-hf"].weights_present is False
     assert by_id["missing-url"].weights_present is False
+
+
+def test_build_catalog_hides_splash_models_when_splash_binary_path_is_absent(
+    tmp_path: Path,
+) -> None:
+    hf = tmp_path / "hf"
+    snap = hf / "models--google--gemma-4-E4B-it-qat-q4_0-gguf" / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "gemma.gguf").write_bytes(b"g" * 16)
+    config = make_config(tmp_path)
+    splash = EngineConfig(
+        name="splash",
+        kind="managed",
+        listen="http://127.0.0.1:18000",
+        command=(str(tmp_path / "missing-splash-bin"), "serve", "--max-context", "128K"),
+        ready_path="/ready",
+    )
+    config = replace(
+        config,
+        engines={**config.engines, "splash": splash},
+        paths=replace(config.paths, hf_cache=hf),
+    )
+
+    async def scenario() -> Catalog:
+        async with aiohttp.ClientSession() as session:
+            return await build_catalog(config, session, (None, None))
+
+    catalog = asyncio.run(scenario())
+
+    assert catalog.engines["splash"] == ()
+
+
+def test_build_catalog_uses_splash_max_context_flag_and_live_maximum_context_tokens(
+    tmp_path: Path,
+) -> None:
+    hf = tmp_path / "hf"
+    for repo in ("models--unsloth--Qwen4-35B-A3B-GGUF", "models--org--other"):
+        snap = hf / repo / "snapshots" / "rev1"
+        snap.mkdir(parents=True)
+        (snap / "weights.gguf").write_bytes(b"w" * 16)
+
+    app = web.Application()
+
+    async def ready(request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok"})
+
+    async def status(request: web.Request) -> web.Response:
+        return web.json_response(
+            {"model": "unsloth/Qwen4-35B-A3B-GGUF", "maximum_context_tokens": 131072}
+        )
+
+    app.router.add_get("/ready", ready)
+    app.router.add_get("/status", status)
+
+    async def scenario() -> Catalog:
+        async with TestServer(app) as server:
+            config = make_config(tmp_path)
+            splash = EngineConfig(
+                name="splash",
+                kind="managed",
+                listen=f"http://127.0.0.1:{server.port}",
+                command=("splash", "serve", "--max-context", "64K"),
+                ready_path="/ready",
+            )
+            config = replace(
+                config,
+                engines={**config.engines, "splash": splash},
+                paths=replace(config.paths, hf_cache=hf),
+            )
+            async with aiohttp.ClientSession() as session:
+                return await build_catalog(config, session, (None, None))
+
+    catalog = asyncio.run(scenario())
+    by_id = {m.id: m for m in catalog.engines["splash"]}
+
+    assert by_id["unsloth/Qwen4-35B-A3B-GGUF"].context_window == 131072
+    assert by_id["unsloth/Qwen4-35B-A3B-GGUF"].presence == "hot"
+    assert by_id["org/other"].context_window == 65536
+
+
+def test_catalog_find_resolves_aliases(tmp_path: Path) -> None:
+    paths = write_catalog(tmp_path)
+    models = scan_llama_cpp(paths, loaded_model=None, trained=supplied_trained_context)
+    catalog = Catalog(engines={"llama-cpp": models})
+
+    found = catalog.find("llama-cpp", "gemma-4-e4b-it")
+
+    assert found is not None
+    assert found.id == DEFAULT_MODEL
