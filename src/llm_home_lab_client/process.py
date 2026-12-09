@@ -105,10 +105,12 @@ async def run_command(argv: Sequence[str], timeout_s: float) -> CommandResult:
     try:
         output, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
     except TimeoutError:
-        await kill_group(proc, grace_s=5.0)
+        with contextlib.suppress(ProcessError):
+            await kill_group(proc, grace_s=5.0)
         return CommandResult(returncode=None, stdout="", timed_out=True)
     except asyncio.CancelledError:
-        await kill_group(proc, grace_s=5.0)
+        with contextlib.suppress(ProcessError):
+            await kill_group(proc, grace_s=5.0)
         raise
     return CommandResult(
         returncode=proc.returncode, stdout=output.decode(errors="replace"), timed_out=False

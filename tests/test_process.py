@@ -379,3 +379,42 @@ def test_kill_group_raises_when_a_leader_survives_sigkill_instead_of_waiting_for
 
     with pytest.raises(ProcessError):
         asyncio.run(asyncio.wait_for(kill_group(leader, 0.2), 5.0))
+
+
+def test_run_command_timeout_still_reports_a_timeout_when_the_group_survives_sigkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def stuck_kill_group(proc: asyncio.subprocess.Process, grace_s: float) -> None:
+        proc.kill()
+        await proc.wait()
+        raise ProcessError("process survived SIGKILL")
+
+    monkeypatch.setattr(process, "kill_group", stuck_kill_group)
+
+    result = asyncio.run(run_command([sys.executable, "-c", "import time; time.sleep(5)"], 0.3))
+
+    assert result.timed_out is True
+    assert result.returncode is None
+
+
+def test_cancelling_run_command_still_raises_cancelled_when_the_group_survives_sigkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def stuck_kill_group(proc: asyncio.subprocess.Process, grace_s: float) -> None:
+        proc.kill()
+        await proc.wait()
+        raise ProcessError("process survived SIGKILL")
+
+    monkeypatch.setattr(process, "kill_group", stuck_kill_group)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            run_command([sys.executable, "-c", "import time; time.sleep(5)"], 30)
+        )
+        await asyncio.sleep(0.2)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
