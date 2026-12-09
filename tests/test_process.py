@@ -6,9 +6,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 
+from llm_home_lab_client import process
 from llm_home_lab_client.process import (
     Backoff,
     ManagedProcess,
@@ -357,3 +359,23 @@ def test_a_cancelled_stop_still_kills_a_group_that_ignores_sigterm(tmp_path: Pat
         return await asyncio.wait_for(proc.wait(), 3.0)
 
     assert asyncio.run(scenario()) == -signal.SIGKILL
+
+
+def test_kill_group_raises_when_a_leader_survives_sigkill_instead_of_waiting_forever(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class StuckLeader:
+        pid = 4242
+        returncode = None
+
+        async def wait(self) -> int:
+            await asyncio.Event().wait()
+            return 0
+
+    monkeypatch.setattr(process, "_group_alive", lambda pgid: True)
+    monkeypatch.setattr(process, "_signal_group", lambda pgid, sig: None)
+
+    leader = cast(asyncio.subprocess.Process, StuckLeader())
+
+    with pytest.raises(ProcessError):
+        asyncio.run(asyncio.wait_for(kill_group(leader, 0.2), 5.0))

@@ -77,7 +77,10 @@ async def kill_group(proc: asyncio.subprocess.Process, grace_s: float) -> None:
             except TimeoutError:
                 if _group_alive(pgid):
                     _signal_group(pgid, signal.SIGKILL)
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), grace_s)
+                except TimeoutError as exc:
+                    raise ProcessError(f"process {pgid} did not exit after SIGKILL") from exc
         if await _wait_group_gone(pgid, grace_s):
             return
         if _group_alive(pgid):
