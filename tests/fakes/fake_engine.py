@@ -77,6 +77,10 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--chat-queue", type=float, default=0.0)
     parser.add_argument("--chat-work", type=float, default=0.0)
     parser.add_argument("--chat-body-delay", type=float, default=0.0)
+    parser.add_argument("--models-preset", default=None)
+    parser.add_argument("--fail-load-model", default=None)
+    parser.add_argument("--load-delay", type=float, default=0.0)
+    parser.add_argument("--load-log", default=None)
     return parser.parse_args(argv)
 
 
@@ -103,8 +107,57 @@ def _spawn_grandchild(path: str, serve_port: int | None) -> None:
         handle.write(str(child.pid))
 
 
+class RouterState:
+    """In-memory router model table used when ``--models-preset`` is passed."""
+
+    def __init__(self, fail_model: str | None, load_delay: float, log_path: str | None) -> None:
+        self.lock = threading.Lock()
+        self.fail_model = fail_model
+        self.load_delay = load_delay
+        self.log_path = log_path
+        self.statuses: dict[str, dict[str, Any]] = {}
+        self.loaded: str | None = None
+
+    def _log(self, event: str, model: str) -> None:
+        if self.log_path is None:
+            return
+        with open(self.log_path, "a", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()}:{event}:{model}\n")
+
+    def request_load(self, model: str) -> None:
+        self._log("load", model)
+        with self.lock:
+            for existing in list(self.statuses):
+                if existing != model and self.statuses[existing].get("value") == "loaded":
+                    self.statuses[existing] = {"value": "unloaded", "failed": False}
+            self.loaded = None
+            self.statuses[model] = {"value": "loading", "failed": False}
+
+        def finish() -> None:
+            with self.lock:
+                if model == self.fail_model:
+                    self.statuses[model] = {"value": "unloaded", "failed": True, "exit_code": 1}
+                else:
+                    self.statuses[model] = {"value": "loaded", "failed": False}
+                    self.loaded = model
+
+        if self.load_delay > 0:
+            threading.Timer(self.load_delay, finish).start()
+        else:
+            finish()
+
+    def models_payload(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "data": [
+                    {"id": model_id, "status": dict(status)}
+                    for model_id, status in self.statuses.items()
+                ]
+            }
+
+
 def _make_handler(
-    args: argparse.Namespace, started: float, slots: SlotState
+    args: argparse.Namespace, started: float, slots: SlotState, router: RouterState | None
 ) -> type[BaseHTTPRequestHandler]:
     never_ready = args.slow_model is not None and args.model == args.slow_model
 
@@ -138,13 +191,20 @@ def _make_handler(
             }
 
         def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             if path == args.ready_path:
                 ready = is_ready()
                 self._send(200 if ready else 503, {"status": "ok" if ready else "loading"})
             elif path == "/status":
                 self._send(200, {"model": args.status_model})
+            elif path == "/models" and router is not None:
+                self._send(200, router.models_payload())
             elif path == "/slots":
+                if router is not None and "model=" not in query:
+                    self._send(
+                        400, {"error": {"message": "model name is missing from the request"}}
+                    )
+                    return
                 with slots.lock:
                     processing = slots.lab | slots.foreign | set(range(args.busy))
                     tasks = dict(slots.task_ids)
@@ -166,6 +226,13 @@ def _make_handler(
                 chosen = set(json.loads(raw).get("slots", []))
                 slots.set_foreign(chosen)
                 self._send(200, {"foreign": sorted(chosen)})
+            elif path == "/models/load" and router is not None:
+                model_id = str(json.loads(raw).get("model", ""))
+                if not model_id:
+                    self._send(400, {"error": {"message": "missing model"}})
+                    return
+                router.request_load(model_id)
+                self._send(200, {"success": True})
             elif path == CHAT_PATH:
                 self._chat(raw)
             else:
@@ -202,7 +269,12 @@ def main(argv: list[str] | None = None) -> None:
         _spawn_grandchild(args.grandchild_pid_file, serve_port=None)
     _schedule_exit(args)
     started = time.monotonic()
-    handler = _make_handler(args, started, SlotState())
+    router = (
+        RouterState(args.fail_load_model, args.load_delay, args.load_log)
+        if args.models_preset is not None
+        else None
+    )
+    handler = _make_handler(args, started, SlotState(), router)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     server.serve_forever()

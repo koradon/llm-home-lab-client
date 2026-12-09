@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -70,6 +71,35 @@ def build_argv(engine: EngineConfig, model: Model) -> list[str]:
         "context_window": str(model.context_window),
     }
     return [part.format(**values) for part in engine.command]
+
+
+def is_router_engine(engine: EngineConfig) -> bool:
+    """Return True when the managed engine runs in llama-server router mode."""
+    return "--models-preset" in engine.command or "--models-dir" in engine.command
+
+
+def _router_model_state(payload: Any, model_id: str) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    entries = payload.get("data")
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("id") != model_id:
+            continue
+        status = entry.get("status")
+        if not isinstance(status, dict):
+            return None
+        value = status.get("value")
+        if value == "loaded":
+            return "loaded"
+        if value == "unloaded" and (
+            status.get("failed") is True
+            or (isinstance(status.get("exit_code"), int) and status["exit_code"] != 0)
+        ):
+            return "failed"
+        return str(value) if value is not None else None
+    return None
 
 
 def _iso(moment: datetime | None) -> str | None:
@@ -302,9 +332,8 @@ class NodeService:
         engine = self._engine
         if engine is None or not self._child_running():
             return None
-        port = self._config.managed_engine(engine).port
         generation = self._generation
-        slots = await fetch_json(self._session, f"{LOCAL_BASE.format(port=port)}/slots")
+        slots = await fetch_json(self._session, self._slots_url(engine))
         if generation != self._generation or not self._child_running():
             return None
         if not isinstance(slots, list):
@@ -331,10 +360,9 @@ class NodeService:
             self._engine_slots = None
             self._foreign_in_flight = 0
             return
-        port = self._config.managed_engine(self._engine).port
         generation = self._generation
         sampled = list(self._links)
-        slots = await fetch_json(self._session, f"{LOCAL_BASE.format(port=port)}/slots")
+        slots = await fetch_json(self._session, self._slots_url(self._engine))
         if generation != self._generation:
             return
         if not isinstance(slots, list):
@@ -398,6 +426,13 @@ class NodeService:
 
     def _child_running(self) -> bool:
         return self._child is not None and self._child.is_running()
+
+    def _slots_url(self, engine_name: str) -> str:
+        engine = self._config.managed_engine(engine_name)
+        base = f"{LOCAL_BASE.format(port=engine.port)}/slots"
+        if is_router_engine(engine) and self._model is not None:
+            return f"{base}?model={quote(self._model, safe='')}&autoload=false"
+        return base
 
     def _serving(self, engine: str, model_id: str) -> bool:
         return self._engine == engine and self._model == model_id and self._child_running()
@@ -583,6 +618,33 @@ class NodeService:
         crash_recovery: bool = False,
     ) -> None:
         self._state = "switching"
+        target_engine = self._config.managed_engine(engine)
+        if (
+            not crash_recovery
+            and self._engine == engine
+            and self._child is not None
+            and self._child.is_running()
+            and is_router_engine(target_engine)
+        ):
+            self._engine_slots = None
+            self._foreign_in_flight = 0
+            self._links.clear()
+            self._set_stage("load")
+            try:
+                await self._load_router_model_locked(
+                    self._child, target_engine.port, model.id, warm_s
+                )
+            except ProcessError as exc:
+                LOG.error("router switch to %s/%s failed: %s", engine, model.id, exc)
+                await self._recover_locked(
+                    str(exc), failed=(engine, model.id), crash_recovery=crash_recovery
+                )
+                return
+            self._model = model.id
+            self._backoff.reset()
+            self._state = "ready"
+            return
+
         try:
             await self._stop_child_locked()
         except ProcessError as exc:
@@ -607,6 +669,41 @@ class NodeService:
         self._state = "error"
         self._rearm_holder_after_failure()
 
+    async def _load_router_model_locked(
+        self, child: ManagedProcess, port: int, model_id: str, timeout_s: float
+    ) -> None:
+        """Ask a running llama-server router to load ``model_id`` and wait until it is loaded."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        base = LOCAL_BASE.format(port=port)
+        remaining = max(0.1, deadline - loop.time())
+        try:
+            async with self._session.post(
+                f"{base}/models/load",
+                json={"model": model_id},
+                timeout=aiohttp.ClientTimeout(total=remaining),
+            ) as resp:
+                if resp.status >= 400:
+                    body = (await resp.text()).strip()
+                    raise ProcessError(
+                        f"router refused load of {model_id}: HTTP {resp.status} {body}".strip()
+                    )
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise ProcessError(f"router load request failed for {model_id}: {exc}") from exc
+
+        while True:
+            if not child.is_running():
+                raise ProcessError(f"router exited while loading {model_id}")
+            payload = await fetch_json(self._session, f"{base}/models")
+            state = _router_model_state(payload, model_id)
+            if state == "loaded":
+                return
+            if state == "failed":
+                raise ProcessError(f"router failed to load {model_id}")
+            if loop.time() >= deadline:
+                raise ProcessError(f"router did not load {model_id} within {timeout_s:g}s")
+            await asyncio.sleep(POLL_S)
+
     async def _start_locked(self, engine_name: str, model: Model, warm_s: float) -> None:
         engine = self._config.managed_engine(engine_name)
         try:
@@ -616,6 +713,8 @@ class NodeService:
             raise ProcessError(f"engine {engine_name} has a bad command template: {exc}") from exc
         if not argv:
             raise ProcessError(f"engine {engine_name} has no command configured")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + warm_s
         self._generation += 1
         child = ManagedProcess(argv, port=port)
         self._child = child
@@ -624,7 +723,11 @@ class NodeService:
         self._track_watcher(child, self._generation)
         self._set_stage("warmup")
         url = f"{LOCAL_BASE.format(port=port)}{engine.ready_path}"
-        await child.wait_ready(url, warm_s)
+        await child.wait_ready(url, max(0.1, deadline - loop.time()))
+        if is_router_engine(engine):
+            await self._load_router_model_locked(
+                child, port, model.id, max(0.1, deadline - loop.time())
+            )
         self._engine = engine_name
         self._model = model.id
         self._backoff.reset()
@@ -653,14 +756,38 @@ class NodeService:
     async def _recover_locked(
         self, reason: str, failed: tuple[str, str], *, crash_recovery: bool
     ) -> None:
-        """After a failed activation, stop the engine and try the default model once."""
+        """After a failed activation, recover to the default model."""
+        default = self._default_pair()
+        model = self._catalog.find(*default)
+        if (
+            model is not None
+            and failed != default
+            and self._child is not None
+            and self._child.is_running()
+            and self._engine == default[0]
+            and is_router_engine(self._config.managed_engine(default[0]))
+        ):
+            default_engine = self._config.managed_engine(default[0])
+            try:
+                await self._load_router_model_locked(
+                    self._child,
+                    default_engine.port,
+                    model.id,
+                    float(self._config.policy.cold_warmup_timeout_s),
+                )
+            except ProcessError as exc:
+                LOG.error("%s; in-router default revert failed: %s", reason, exc)
+            else:
+                self._model = model.id
+                self._backoff.reset()
+                self._clear_holder()
+                self._state = "ready"
+                return
         try:
             await self._stop_child_locked()
         except ProcessError as exc:
             self._stop_failed(exc)
             return
-        default = self._default_pair()
-        model = self._catalog.find(*default)
         if model is None:
             self._clear_holder()
             self._state = "error"
