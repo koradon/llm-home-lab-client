@@ -238,6 +238,33 @@ def test_link_created_while_a_sample_is_fetching_survives_that_sample(tmp_path: 
     assert status["external_load"] is False
 
 
+def test_sample_fetch_that_outlives_an_engine_stop_writes_no_engine_values(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(config) as node:
+            await _set_foreign(_engine_port(node), [0])
+            real_fetch = node_module.fetch_json
+            stopped = [False]
+
+            async def fetch_then_stop(session: aiohttp.ClientSession, url: str) -> Any:
+                result = await real_fetch(session, url)
+                if not stopped[0]:
+                    stopped[0] = True
+                    await node.shutdown()
+                return result
+
+            with patch.object(node_module, "fetch_json", fetch_then_stop):
+                await node.sample_telemetry()
+            return node.status()
+
+    status = asyncio.run(scenario())
+
+    assert status["active_engine"] is None
+    assert status["foreign_in_flight"] == 0
+    assert status["external_load"] is False
+
+
 def test_client_supplied_id_slot_is_dropped_when_no_slot_is_free(tmp_path: Path) -> None:
     config = make_config(tmp_path, llama_extra=("--busy", "8"))
     body = {**CHAT, "id_slot": 2}

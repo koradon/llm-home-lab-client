@@ -309,8 +309,11 @@ class NodeService:
             self._foreign_in_flight = 0
             return
         port = self._config.managed_engine(self._engine).port
+        generation = self._generation
         sampled = list(self._links)
         slots = await fetch_json(self._session, f"{LOCAL_BASE.format(port=port)}/slots")
+        if generation != self._generation:
+            return
         if not isinstance(slots, list):
             self._engine_slots = None
             self._foreign_in_flight = 0
