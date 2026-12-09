@@ -32,14 +32,13 @@ def build_payload(config: NodeConfig, catalog_revision: str, reason: str) -> dic
 async def send_announce(
     session: aiohttp.ClientSession,
     gateway_url: str,
-    token: str,
+    token: str | None,
     payload: dict[str, Any],
 ) -> None:
     """POST one announcement; anything but 202 raises AnnounceError."""
     url = f"{gateway_url.rstrip('/')}{ANNOUNCE_PATH}"
-    async with session.post(
-        url, json=payload, headers={"Authorization": f"Bearer {token}"}
-    ) as resp:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    async with session.post(url, json=payload, headers=headers) as resp:
         if resp.status != ACCEPTED:
             body = (await resp.text())[:200]
             raise AnnounceError(f"gateway answered {resp.status}: {body}")
@@ -48,7 +47,7 @@ async def send_announce(
 async def announce_with_retry(
     session: aiohttp.ClientSession,
     gateway_url: str,
-    token: str,
+    token: str | None,
     payload: dict[str, Any],
     *,
     attempts: int = 5,

@@ -102,7 +102,7 @@ def load_config(path: Path) -> NodeConfig:
         listen_host=str(proxy["listen_host"]),
         listen_port=int(proxy["listen_port"]),
         gateway_url=str(raw["gateway"]["url"]),
-        token_env=str(node["token_env"]),
+        token_env=str(node.get("token_env", "")),
         brew_timeout_s=float(node["brew_timeout_s"]),
         policy=policy,
         engines=engines,
