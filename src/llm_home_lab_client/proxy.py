@@ -173,11 +173,17 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
         port = node.begin_request(is_lab_chat)
     except NodeError as exc:
         return _node_error(exc)
+    generation = node.generation
     link: SlotLink | None = None
     try:
         payload = await request.read()
         if is_lab_chat:
             payload, link = await _pin_to_free_slot(node, payload)
+        if node.generation != generation:
+            return web.json_response(
+                error_body("engine_unavailable", "the engine changed while the request was read"),
+                status=503,
+            )
         return await _forward(request, port, payload)
     finally:
         node.end_request(is_lab_chat, link)

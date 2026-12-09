@@ -219,6 +219,32 @@ def test_engine_that_cannot_be_reached_is_502_with_an_error_body(tmp_path: Path)
     validate_response_body(DOCUMENT, "/props", "get", "502", body)
 
 
+def test_a_request_whose_engine_changes_before_it_is_forwarded_is_refused_with_503(
+    tmp_path: Path,
+) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        real_read = web.Request.read
+
+        async def read_while_engine_restarts(request: web.Request) -> bytes:
+            body = await real_read(request)
+            node._generation += 1
+            return body
+
+        with patch.object(web.Request, "read", read_while_engine_restarts):
+            resp = await client.post(
+                "/tokenize",
+                data=b'{"content": "hi"}',
+                headers={**AUTH, "Content-Type": "application/json"},
+            )
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 503
+    assert body["error"]["code"] == "engine_unavailable"
+    validate_response_body(DOCUMENT, "/tokenize", "post", "503", body)
+
+
 def test_an_engine_that_drops_mid_stream_gets_no_second_status(tmp_path: Path) -> None:
     async def truncating_engine(request: web.Request) -> web.StreamResponse:
         reply = web.StreamResponse(status=200, headers={"Content-Length": "100"})

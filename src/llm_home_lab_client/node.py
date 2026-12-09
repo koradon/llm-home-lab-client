@@ -275,6 +275,10 @@ class NodeService:
 
     # ----- proxy hooks -----------------------------------------------------------------
 
+    @property
+    def generation(self) -> int:
+        return self._generation
+
     def begin_request(self, occupies_slot: bool) -> int:
         """Return the serving engine's port; count the request only when it occupies a slot."""
         engine = self._engine

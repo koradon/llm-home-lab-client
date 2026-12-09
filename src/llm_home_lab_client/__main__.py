@@ -1,7 +1,8 @@
 """Run the node service: brew update, proxy on 0.0.0.0:8081, boot, announce, watchdog, telemetry.
 
 The proxy starts before the default engine finishes warming, so ``/health`` and
-``/v1/node/status`` answer during a boot. The brew update is bounded and never blocks startup.
+``/v1/node/status`` answer during a boot. The brew update is bounded; the default engine starts
+only after it finishes, fails, or times out.
 """
 
 from __future__ import annotations
