@@ -264,24 +264,29 @@ def test_engine_crash_is_marked_and_the_default_restarts_after_backoff(tmp_path:
 
 
 def test_passive_telemetry_reports_foreign_load_apart_from_lab_requests(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         config = make_config(tmp_path, llama_extra=("--busy", "3"))
         async with running_node(config) as node:
             await node.sample_telemetry()
             before = node.status()
             node.begin_request(True)
             await node.sample_telemetry()
-            during = node.status()
+            admitted = node.status()
+            node.begin_stream(True)
+            await node.sample_telemetry()
+            streaming = node.status()
+            node.end_stream(True)
             node.end_request(True)
-            return before, during
+            return before, admitted, streaming
 
-    before, during = asyncio.run(scenario())
+    before, admitted, streaming = asyncio.run(scenario())
 
     assert before["engine_total_slots"] == 8
     assert before["foreign_in_flight"] == 3
     assert before["external_load"] is True
-    assert during["lab_in_flight"] == 1
-    assert during["foreign_in_flight"] == 2
+    assert admitted["lab_in_flight"] == 1
+    assert admitted["foreign_in_flight"] == 3
+    assert streaming["foreign_in_flight"] == 2
 
 
 def test_non_slot_requests_are_not_counted_as_lab_load(tmp_path: Path) -> None:
@@ -356,30 +361,48 @@ def test_a_cold_load_longer_than_the_ttl_is_not_reverted(tmp_path: Path) -> None
     assert status["holder_expires_at"] == _expires(clock, 1)
 
 
-def test_a_revert_whose_drain_fails_is_retried_until_the_default_serves(tmp_path: Path) -> None:
+def _release_trigger(node: NodeService, clock: FakeClock) -> None:
+    node.release(holder=HOLDER, force=False)
+
+
+def _expiry_trigger(node: NodeService, clock: FakeClock) -> None:
+    clock.advance(181)
+    node.status()
+
+
+def _switch_back_trigger(node: NodeService, clock: FakeClock) -> None:
+    _switch(node, DEFAULT_MODEL)
+
+
+@pytest.mark.parametrize(
+    "trigger", [_release_trigger, _expiry_trigger, _switch_back_trigger]
+)
+def test_a_failed_drain_never_leaves_a_non_default_model_ready(
+    tmp_path: Path, trigger: Callable[[NodeService, FakeClock], None]
+) -> None:
     config = make_config(tmp_path)
     config = replace(config, policy=replace(config.policy, drain_timeout_s=1))
 
     async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
-        async with running_node(config) as node:
+        clock = FakeClock()
+        async with running_node(config, clock=clock) as node:
             _switch(node, SECOND_MODEL)
             await node.settle()
             node.begin_request(True)
-            node.release(holder=HOLDER, force=False)
-            await node.settle()
+            trigger(node, clock)
+            await asyncio.sleep(1.5)
             stuck = node.status()
             node.end_request(True)
-            node.ensure_default()
             await node.settle()
             return stuck, node.status()
 
     stuck, status = asyncio.run(scenario())
 
-    assert stuck["state"] == "ready"
-    assert stuck["active_model"] == SECOND_MODEL
+    assert stuck["ready"] is False
     assert stuck["holder"] is None
     assert status["active_model"] == DEFAULT_MODEL
     assert status["state"] == "ready"
+    assert status["holder"] is None
 
 
 def test_catalog_change_announces_the_new_revision(tmp_path: Path) -> None:

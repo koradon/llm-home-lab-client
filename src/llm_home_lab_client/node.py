@@ -96,6 +96,7 @@ class NodeService:
         self._stage: str | None = None
         self._stage_started = 0.0
         self._lab_in_flight = 0
+        self._lab_streaming = 0
         self._foreign_in_flight = 0
         self._engine_slots: int | None = None
         self._memory_pressure = "normal"
@@ -245,14 +246,6 @@ class NodeService:
         if not (self._state == "ready" and self._serving(*self._default_pair())):
             self._schedule_revert()
 
-    def ensure_default(self) -> None:
-        if (
-            self._holder is None
-            and self._state == "ready"
-            and not self._serving(*self._default_pair())
-        ):
-            self._schedule_revert()
-
     # ----- proxy hooks -----------------------------------------------------------------
 
     def begin_request(self, occupies_slot: bool) -> int:
@@ -267,6 +260,14 @@ class NodeService:
     def end_request(self, occupies_slot: bool) -> None:
         if occupies_slot:
             self._lab_in_flight -= 1
+
+    def begin_stream(self, occupies_slot: bool) -> None:
+        if occupies_slot:
+            self._lab_streaming += 1
+
+    def end_stream(self, occupies_slot: bool) -> None:
+        if occupies_slot:
+            self._lab_streaming -= 1
 
     # ----- passive telemetry -----------------------------------------------------------
 
@@ -287,7 +288,7 @@ class NodeService:
             return
         self._engine_slots = len(slots)
         busy = sum(1 for slot in slots if isinstance(slot, dict) and slot.get("is_processing"))
-        self._foreign_in_flight = max(0, busy - self._lab_in_flight)
+        self._foreign_in_flight = max(0, busy - self._lab_streaming)
 
     # ----- lifecycle -------------------------------------------------------------------
 
@@ -406,7 +407,11 @@ class NodeService:
             LOG.warning("switch to %s/%s abandoned: %s", engine, model.id, exc)
             self._last_error = str(exc)
             self._clear_holder()
-            self._state = "ready" if self._child_running() else "error"
+            if self._serving(*self._default_pair()):
+                self._state = "ready"
+            else:
+                self._state = "error"
+                self._schedule_revert()
             return
         await self._activate_locked(engine, model, warm_s)
 

@@ -173,12 +173,14 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
     except NodeError as exc:
         return _node_error(exc)
     try:
-        return await _forward(request, port)
+        return await _forward(request, node, port, occupies_slot)
     finally:
         node.end_request(occupies_slot)
 
 
-async def _forward(request: web.Request, port: int) -> web.StreamResponse:
+async def _forward(
+    request: web.Request, node: NodeService, port: int, occupies_slot: bool
+) -> web.StreamResponse:
     session: aiohttp.ClientSession = request.app[UPSTREAM_KEY]
     headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
     headers["Host"] = UPSTREAM_HOST
@@ -190,13 +192,17 @@ async def _forward(request: web.Request, port: int) -> web.StreamResponse:
         )
     except aiohttp.ClientError as exc:
         return web.json_response(error_body("engine_unreachable", str(exc)), status=502)
-    async with upstream:
-        reply = web.StreamResponse(status=upstream.status, reason=upstream.reason)
-        for key, value in upstream.headers.items():
-            if key.lower() not in HOP_BY_HOP:
-                reply.headers[key] = value
-        await reply.prepare(request)
-        async for chunk in upstream.content.iter_any():
-            await reply.write(chunk)
-        await reply.write_eof()
-        return reply
+    node.begin_stream(occupies_slot)
+    try:
+        async with upstream:
+            reply = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+            for key, value in upstream.headers.items():
+                if key.lower() not in HOP_BY_HOP:
+                    reply.headers[key] = value
+            await reply.prepare(request)
+            async for chunk in upstream.content.iter_any():
+                await reply.write(chunk)
+            await reply.write_eof()
+            return reply
+    finally:
+        node.end_stream(occupies_slot)
