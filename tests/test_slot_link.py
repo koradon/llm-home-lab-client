@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from llm_home_lab_client import node as node_module
 from llm_home_lab_client.contract import load_contract
 from llm_home_lab_client.node import NodeService, SlotLink
+from llm_home_lab_client.process import fetch_json
 from llm_home_lab_client.proxy import create_app
 from tests.support import make_config, running_node
 
@@ -210,7 +211,7 @@ def test_link_created_while_a_sample_is_fetching_survives_that_sample(tmp_path: 
 
     async def scenario() -> tuple[SlotLink | None, dict[str, Any]]:
         async with running_node(config) as node:
-            real_fetch = node_module.fetch_json
+            real_fetch = fetch_json
             pending = [True]
             linked: list[SlotLink | None] = []
 
@@ -244,7 +245,7 @@ def test_sample_fetch_that_outlives_an_engine_stop_writes_no_engine_values(tmp_p
     async def scenario() -> dict[str, Any]:
         async with running_node(config) as node:
             await _set_foreign(_engine_port(node), [0])
-            real_fetch = node_module.fetch_json
+            real_fetch = fetch_json
             stopped = [False]
 
             async def fetch_then_stop(session: aiohttp.ClientSession, url: str) -> Any:

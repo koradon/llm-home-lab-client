@@ -337,11 +337,11 @@ class NodeService:
     ) -> None:
         """Judge only the links that existed when the sample's fetch started.
 
-        Adopt the first task a linked slot reports while processing. A link whose slot is seen idle
-        before any task was adopted is dropped, so a task that appears on that slot later is counted
-        as foreign. An adopted link is dropped as soon as its slot reports a different ``id_task`` or
-        none at all, even while the slot stays busy and even while the lab relay is still open. Links
-        created while the fetch was in flight are left for the next sample.
+        Adopt the first task a linked slot reports while processing. A link whose slot is seen
+        idle before any task was adopted is dropped, so a task that appears on that slot later is
+        counted as foreign. An adopted link is dropped as soon as its slot reports a different
+        ``id_task`` or none at all, even while the slot stays busy and even while the lab relay is
+        still open. Links created while the fetch was in flight are left for the next sample.
         """
         dropped: list[SlotLink] = []
         for link in sampled:
