@@ -214,10 +214,8 @@ class ManagedProcess:
         proc = self._proc
         if proc is None:
             return
-        try:
-            await kill_group(proc, self._stop_grace_s)
-        finally:
-            self._proc = None
+        await kill_group(proc, self._stop_grace_s)
+        self._proc = None
         await wait_port_free(self._port, self._port_wait_s)
 
 

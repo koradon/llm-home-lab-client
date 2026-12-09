@@ -487,11 +487,12 @@ class NodeService:
                 if self._serving(engine, model.id):
                     self._state = "ready"
                 else:
-                    await self._switch_locked(engine, model, drain_s, warm_s)
+                    await self._switch_locked(engine, model, drain_s, warm_s, revert)
                 if holder is not None and self._holder == holder and self._state == "ready":
                     self._holder_expires = self._now() + timedelta(seconds=ttl_s)
                 if (
                     revert is not None
+                    and self._revert_token is revert
                     and self._state == "ready"
                     and self._serving(engine, model.id)
                 ):
@@ -499,6 +500,7 @@ class NodeService:
             finally:
                 if self._revert_token is revert:
                     self._revert_token = None
+                self._rearm_holder_after_failure()
                 self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
@@ -514,11 +516,19 @@ class NodeService:
             finally:
                 if self._revert_token is token:
                     self._revert_token = None
+                self._rearm_holder_after_failure()
                 self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
+    def _rearm_holder_after_failure(self) -> None:
+        """A holder kept in error gets a fresh TTL, so its expiry retries the return to default."""
+        if self._state == "error" and self._holder is not None:
+            self._holder_expires = self._now() + timedelta(
+                seconds=self._config.policy.default_holder_ttl_s
+            )
+
     async def _switch_locked(
-        self, engine: str, model: Model, drain_s: float, warm_s: float
+        self, engine: str, model: Model, drain_s: float, warm_s: float, revert: object | None
     ) -> None:
         try:
             await self._drain_locked(drain_s)
@@ -530,7 +540,8 @@ class NodeService:
                 self._state = "ready"
             else:
                 self._state = "error"
-                self._schedule_revert()
+                if self._revert_token is None or self._revert_token is revert:
+                    self._schedule_revert()
             return
         await self._activate_locked(engine, model, warm_s)
 
@@ -607,7 +618,11 @@ class NodeService:
         if child is None:
             return
         self._set_stage("unload")
-        await child.stop()
+        try:
+            await child.stop()
+        except ProcessError:
+            self._child = child
+            raise
 
     async def _recover_locked(self, reason: str, failed: tuple[str, str]) -> None:
         """After a failed activation, stop the engine and try the default model once."""

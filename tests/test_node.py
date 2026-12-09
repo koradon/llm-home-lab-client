@@ -737,28 +737,131 @@ def test_ttl_expiry_keeps_the_holder_until_the_non_default_child_has_stopped(
 def test_a_second_release_during_drain_starts_no_new_revert_and_a_later_holder_survives(
     tmp_path: Path,
 ) -> None:
-    async def scenario() -> tuple[int, int, dict[str, Any], FakeClock]:
+    async def scenario() -> tuple[int, str, dict[str, Any], FakeClock]:
         clock = FakeClock()
         async with running_node(make_config(tmp_path), clock=clock) as node:
             _switch(node, SECOND_MODEL)
             await settle(node)
             node.begin_request(occupies_slot=True)
-            first = node.release(holder=HOLDER, force=False)
+            node.release(holder=HOLDER, force=False)
+            await _wait_for(lambda: node.state == "draining")
             second = node.release(holder=HOLDER, force=False)
+            state_after_second = node.state
             node.end_request(occupies_slot=True)
             await settle(node)
             _switch(node, SECOND_MODEL, holder="gateway-2")
             await settle(node)
-            return second, first, node.status(), clock
+            return second, state_after_second, node.status(), clock
 
-    second, first, status, clock = asyncio.run(scenario())
+    second, state_after_second, status, clock = asyncio.run(scenario())
 
-    assert first == 202
     assert second == 202
+    assert state_after_second == "draining"
     assert status["active_model"] == SECOND_MODEL
     assert status["state"] == "ready"
     assert status["holder"] == "gateway-2"
     assert status["holder_expires_at"] == _expires(clock, 180)
+
+
+def test_a_failed_stop_keeps_the_survivor_tracked_so_a_later_release_stops_it_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_stop = ManagedProcess.stop
+    attempts: list[int] = []
+
+    async def stop_that_leaves_a_live_survivor_once(self: ManagedProcess) -> None:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise ProcessError("process group survived SIGKILL")
+        await original_stop(self)
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], int]:
+        async with running_node(make_config(tmp_path)) as node:
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            monkeypatch.setattr(ManagedProcess, "stop", stop_that_leaves_a_live_survivor_once)
+            node.release(holder=HOLDER, force=False)
+            await settle(node)
+            failed = node.status()
+            node.release(holder=HOLDER, force=False)
+            await settle(node)
+            return failed, node.status(), len(attempts)
+
+    failed, recovered, stop_attempts = asyncio.run(scenario())
+
+    assert failed["state"] == "error"
+    assert failed["holder"] == HOLDER
+    assert recovered["state"] == "ready"
+    assert recovered["active_model"] == DEFAULT_MODEL
+    assert recovered["holder"] is None
+    assert stop_attempts == 2
+
+
+def test_a_failed_stop_rearms_the_holder_ttl_and_its_expiry_retries_the_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_stop = ManagedProcess.stop
+    failures: list[int] = []
+
+    async def stop_that_fails_once(self: ManagedProcess) -> None:
+        if not failures:
+            failures.append(1)
+            raise ProcessError("process group survived SIGKILL")
+        await original_stop(self)
+
+    async def scenario() -> tuple[dict[str, Any], str, dict[str, Any], str]:
+        clock = FakeClock()
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            monkeypatch.setattr(ManagedProcess, "stop", stop_that_fails_once)
+            node.release(holder=HOLDER, force=False)
+            await settle(node)
+            failed = node.status()
+            armed_until = _expires(clock, 180)
+            clock.advance(181)
+            await settle(node)
+            node.status()
+            await settle(node)
+            return failed, node.state, node.status(), armed_until
+
+    failed, state, recovered, armed_until = asyncio.run(scenario())
+
+    assert failed["state"] == "error"
+    assert failed["holder"] == HOLDER
+    assert failed["holder_expires_at"] == armed_until
+    assert state == "ready"
+    assert recovered["active_model"] == DEFAULT_MODEL
+    assert recovered["holder"] is None
+
+
+def test_a_switch_drain_timeout_during_a_queued_revert_leaves_one_revert_and_no_stale_holder(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], FakeClock]:
+        clock = FakeClock()
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            node.begin_request(occupies_slot=True)
+            _switch(node, DEFAULT_MODEL, drain_timeout_s=1)
+            await _wait_for(lambda: node.state == "draining")
+            node.release(holder=HOLDER, force=False)
+            await asyncio.sleep(1.5)
+            node.end_request(occupies_slot=True)
+            await settle(node)
+            after_revert = node.status()
+            _switch(node, SECOND_MODEL, holder="gateway-2")
+            await settle(node)
+            return after_revert, node.status(), clock
+
+    after_revert, later, clock = asyncio.run(scenario())
+
+    assert after_revert["active_model"] == DEFAULT_MODEL
+    assert after_revert["holder"] is None
+    assert later["active_model"] == SECOND_MODEL
+    assert later["holder"] == "gateway-2"
+    assert later["holder_expires_at"] == _expires(clock, 180)
 
 
 def test_a_failed_stop_keeps_the_holder_in_error_and_a_later_release_still_reverts(
