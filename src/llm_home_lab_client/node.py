@@ -326,16 +326,20 @@ class NodeService:
         self._foreign_in_flight = len(processing - linked)
 
     def _update_links(self, slots_by_id: dict[int, dict[str, Any]]) -> None:
-        """Record each link's task on first sight while its slot processes; drop it on any change.
+        """Adopt the first task a linked slot reports while processing; drop the link on any change.
 
-        A link is dropped as soon as its slot reports a different ``id_task`` or none at all, even
-        while the slot stays busy and even while the lab relay is still open.
+        A link whose slot is seen idle before any task was adopted is dropped, so a task that
+        appears on that slot later is counted as foreign. An adopted link is dropped as soon as its
+        slot reports a different ``id_task`` or none at all, even while the slot stays busy and even
+        while the lab relay is still open.
         """
         for link in list(self._links):
             slot = slots_by_id.get(link.slot_id, {})
             task = slot.get("id_task")
             if link.task_id is None:
-                if slot.get("is_processing") and isinstance(task, int):
+                if not slot.get("is_processing"):
+                    self._links.remove(link)
+                elif isinstance(task, int):
                     link.task_id = task
             elif task != link.task_id:
                 self._links.remove(link)

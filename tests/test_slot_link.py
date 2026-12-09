@@ -175,6 +175,34 @@ def test_foreign_request_on_the_pinned_slot_is_counted_while_the_lab_relay_is_op
     assert status["external_load"] is True
 
 
+def test_task_appearing_after_an_idle_sample_is_counted_while_the_relay_is_open(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path, llama_extra=("--chat-work", "0.0", "--chat-body-delay", "3.0"))
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(config) as node:
+            app = create_app(node, DOCUMENT, TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                chat = await _start_chat(client, CHAT)
+                await asyncio.sleep(0.4)
+                await node.sample_telemetry()
+
+                await _set_foreign(_engine_port(node), [0])
+                await node.sample_telemetry()
+                status = node.status()
+                await _set_foreign(_engine_port(node), [])
+                resp = await chat
+                await resp.read()
+        return status
+
+    status = asyncio.run(scenario())
+
+    assert status["lab_in_flight"] == 1
+    assert status["foreign_in_flight"] == 1
+    assert status["external_load"] is True
+
+
 def test_client_supplied_id_slot_is_dropped_when_no_slot_is_free(tmp_path: Path) -> None:
     config = make_config(tmp_path, llama_extra=("--busy", "8"))
     body = {**CHAT, "id_slot": 2}
