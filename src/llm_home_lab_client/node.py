@@ -32,12 +32,13 @@ ChangeCallback = Callable[[str], Coroutine[Any, Any, None]]
 class SlotLink:
     """In-memory link from one lab chat request to the engine slot it was pinned to.
 
-    ``seen`` becomes True once a telemetry sample shows that slot processing. Only linked slots
-    that are processing are lab; the link is never persisted.
+    ``task_id`` is the slot's ``id_task`` as first seen while the slot processes. The link lives
+    only while the slot keeps reporting that task, so a foreign request that takes the slot later
+    is counted even while the lab relay is still open. The link is never persisted.
     """
 
     slot_id: int
-    seen: bool = False
+    task_id: int | None = None
 
 
 class NodeError(Exception):
@@ -314,27 +315,29 @@ class NodeService:
             self._foreign_in_flight = 0
             return
         self._engine_slots = len(slots)
-        processing = {
-            slot["id"]
+        slots_by_id = {
+            slot["id"]: slot
             for slot in slots
-            if isinstance(slot, dict)
-            and slot.get("is_processing")
-            and isinstance(slot.get("id"), int)
+            if isinstance(slot, dict) and isinstance(slot.get("id"), int)
         }
-        self._update_links(processing)
-        linked = {link.slot_id for link in self._links if link.seen}
+        processing = {slot_id for slot_id, slot in slots_by_id.items() if slot.get("is_processing")}
+        self._update_links(slots_by_id)
+        linked = {link.slot_id for link in self._links if link.task_id is not None}
         self._foreign_in_flight = len(processing - linked)
 
-    def _update_links(self, processing: set[int]) -> None:
-        """A link is live from the first sample that shows its slot processing, until it goes idle.
+    def _update_links(self, slots_by_id: dict[int, dict[str, Any]]) -> None:
+        """Record each link's task on first sight while its slot processes; drop it on any change.
 
-        A slot freed by a lab request is not linked any more, so a foreign request that takes it
-        later is counted as foreign, even while the lab relay is still open.
+        A link is dropped as soon as its slot reports a different ``id_task`` or none at all, even
+        while the slot stays busy and even while the lab relay is still open.
         """
         for link in list(self._links):
-            if link.slot_id in processing:
-                link.seen = True
-            elif link.seen:
+            slot = slots_by_id.get(link.slot_id, {})
+            task = slot.get("id_task")
+            if link.task_id is None:
+                if slot.get("is_processing") and isinstance(task, int):
+                    link.task_id = task
+            elif task != link.task_id:
                 self._links.remove(link)
 
     # ----- lifecycle -------------------------------------------------------------------

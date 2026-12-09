@@ -23,16 +23,40 @@ CHAT_PATH = "/v1/chat/completions"
 
 
 class SlotState:
-    """Slots that are processing: lab chats (``lab``) and test-controlled foreign work."""
+    """Slots that are processing: lab chats (``lab``) and test-controlled foreign work.
+
+    Each new occupant of a slot gets a fresh ``id_task``, as llama-server does; an idle slot
+    reports -1.
+    """
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.lab: set[int] = set()
         self.foreign: set[int] = set()
+        self.task_ids: dict[int, int] = {}
+        self._next_task = 0
 
-    def processing(self) -> set[int]:
+    def _occupy(self, slot: int) -> None:
+        self._next_task += 1
+        self.task_ids[slot] = self._next_task
+
+    def start_lab(self, slot: int) -> None:
         with self.lock:
-            return self.lab | self.foreign
+            self.lab.add(slot)
+            self._occupy(slot)
+
+    def end_lab(self, slot: int) -> None:
+        with self.lock:
+            self.lab.discard(slot)
+            self.task_ids.pop(slot, None)
+
+    def set_foreign(self, slots: set[int]) -> None:
+        with self.lock:
+            for slot in self.foreign - slots:
+                self.task_ids.pop(slot, None)
+            for slot in slots - self.foreign:
+                self._occupy(slot)
+            self.foreign = set(slots)
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -120,8 +144,13 @@ def _make_handler(
             elif path == "/status":
                 self._send(200, {"model": args.status_model})
             elif path == "/slots":
-                processing = slots.processing() | set(range(args.busy))
-                listing = [{"id": i, "is_processing": i in processing} for i in range(args.slots)]
+                with slots.lock:
+                    processing = slots.lab | slots.foreign | set(range(args.busy))
+                    tasks = dict(slots.task_ids)
+                listing = [
+                    {"id": i, "is_processing": i in processing, "id_task": tasks.get(i, -1)}
+                    for i in range(args.slots)
+                ]
                 self._send(200, listing)
             elif path == "/props":
                 self._send(200, {**self._echo(), "total_slots": args.slots})
@@ -133,8 +162,9 @@ def _make_handler(
             raw = self.rfile.read(length).decode(errors="replace")
             path = self.path.split("?", 1)[0]
             if path == "/control/processing":
-                slots.foreign = set(json.loads(raw).get("slots", []))
-                self._send(200, {"foreign": sorted(slots.foreign)})
+                chosen = set(json.loads(raw).get("slots", []))
+                slots.set_foreign(chosen)
+                self._send(200, {"foreign": sorted(chosen)})
             elif path == CHAT_PATH:
                 self._chat(raw)
             else:
@@ -147,11 +177,9 @@ def _make_handler(
                 body = {}
             slot = body.get("id_slot", 0) if isinstance(body, dict) else 0
             time.sleep(args.chat_queue)
-            with slots.lock:
-                slots.lab.add(slot)
+            slots.start_lab(slot)
             time.sleep(args.chat_work)
-            with slots.lock:
-                slots.lab.discard(slot)
+            slots.end_lab(slot)
             data = json.dumps({**self._echo(), "body": raw, "slot": slot}).encode()
             self._headers(200, len(data))
             time.sleep(args.chat_body_delay)

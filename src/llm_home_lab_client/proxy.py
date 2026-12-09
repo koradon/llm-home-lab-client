@@ -186,8 +186,8 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
 async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, SlotLink | None]:
     """Set ``id_slot`` on a lab chat body to a free slot. Other fields are left as they were.
 
-    A body that is not a JSON object, or a node with no free slot, is forwarded unchanged and
-    gets no link.
+    The node owns ``id_slot``: a client-supplied value is removed, and when no free slot can be
+    linked the body goes out without one. A body that is not a JSON object is forwarded unchanged.
     """
     try:
         body = json.loads(payload)
@@ -195,10 +195,10 @@ async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, S
         return payload, None
     if not isinstance(body, dict):
         return payload, None
+    body.pop("id_slot", None)
     link = await node.link_slot()
-    if link is None:
-        return payload, None
-    body["id_slot"] = link.slot_id
+    if link is not None:
+        body["id_slot"] = link.slot_id
     return json.dumps(body).encode(), link
 
 
