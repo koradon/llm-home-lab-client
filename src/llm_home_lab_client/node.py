@@ -114,6 +114,7 @@ class NodeService:
         self._revision = self._catalog.revision()
         self._holder: str | None = None
         self._holder_expires: datetime | None = None
+        self._revert_token: object | None = None
         self._stage: str | None = None
         self._stage_started = 0.0
         self._lab_in_flight = 0
@@ -261,7 +262,7 @@ class NodeService:
             self._clear_holder()
             return 204
         self._holder_expires = None
-        if self._state != "releasing":
+        if self._revert_token is None:
             self._schedule_revert()
         return 202
 
@@ -274,7 +275,7 @@ class NodeService:
         if self._state == "ready" and self._serving(*self._default_pair()):
             self._clear_holder()
             return
-        if self._state != "releasing":
+        if self._revert_token is None:
             self._schedule_revert()
 
     # ----- proxy hooks -----------------------------------------------------------------
@@ -440,17 +441,23 @@ class NodeService:
             LOG.error("node task failed", exc_info=task.exception())
 
     def _schedule_revert(self) -> None:
-        """Start one revert to the default. The holder stays set until the default is serving."""
+        """Start one revert to the default. The holder stays set until the default is serving.
+
+        The token marks the revert as pending until it finishes under the lock. Releases and
+        expiries do not schedule another revert while the token is set, whatever state it is in.
+        """
         if self._child is None:
             self._generation += 1
         self._holder_expires = None
         self._state = "releasing"
+        token = object()
+        self._revert_token = token
         engine, model_id = self._default_pair()
         model = self._catalog.find(engine, model_id)
         if model is None:
             self._last_error = f"default model {model_id} is not in the catalog"
             LOG.error(self._last_error)
-            self._spawn(self._abandon_revert())
+            self._spawn(self._abandon_revert(token))
             return
         self._spawn(
             self._transition(
@@ -458,7 +465,7 @@ class NodeService:
                 model,
                 float(self._config.policy.drain_timeout_s),
                 float(self._warm_timeout(model)),
-                clear_holder=True,
+                revert=token,
             )
         )
 
@@ -473,26 +480,41 @@ class NodeService:
         *,
         holder: str | None = None,
         ttl_s: int = 0,
-        clear_holder: bool = False,
+        revert: object | None = None,
     ) -> None:
         async with self._lock:
-            if self._serving(engine, model.id):
-                self._state = "ready"
-            else:
-                await self._switch_locked(engine, model, drain_s, warm_s)
-            if holder is not None and self._holder == holder and self._state == "ready":
-                self._holder_expires = self._now() + timedelta(seconds=ttl_s)
-            if clear_holder and self._state == "ready" and self._serving(engine, model.id):
-                self._clear_holder()
-            self._clear_stage()
+            try:
+                if self._serving(engine, model.id):
+                    self._state = "ready"
+                else:
+                    await self._switch_locked(engine, model, drain_s, warm_s)
+                if holder is not None and self._holder == holder and self._state == "ready":
+                    self._holder_expires = self._now() + timedelta(seconds=ttl_s)
+                if (
+                    revert is not None
+                    and self._state == "ready"
+                    and self._serving(engine, model.id)
+                ):
+                    self._clear_holder()
+            finally:
+                if self._revert_token is revert:
+                    self._revert_token = None
+                self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
-    async def _abandon_revert(self) -> None:
+    async def _abandon_revert(self, token: object) -> None:
         async with self._lock:
-            await self._stop_child_locked()
-            self._clear_holder()
-            self._clear_stage()
-            self._state = "error"
+            try:
+                await self._stop_child_locked()
+            except ProcessError as exc:
+                self._stop_failed(exc)
+            else:
+                self._clear_holder()
+                self._state = "error"
+            finally:
+                if self._revert_token is token:
+                    self._revert_token = None
+                self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
     async def _switch_locked(
@@ -530,6 +552,10 @@ class NodeService:
         self._state = "switching"
         try:
             await self._stop_child_locked()
+        except ProcessError as exc:
+            self._stop_failed(exc)
+            return
+        try:
             await self._start_locked(engine, model, warm_s)
         except ProcessError as exc:
             LOG.error("activating %s/%s failed: %s", engine, model.id, exc)
@@ -537,6 +563,12 @@ class NodeService:
             return
         self._state = "ready"
         self._last_error = None
+
+    def _stop_failed(self, exc: ProcessError) -> None:
+        """The old child may still run, so keep the holder and stop here in error."""
+        LOG.error("stopping the engine failed: %s", exc)
+        self._last_error = str(exc)
+        self._state = "error"
 
     async def _start_locked(self, engine_name: str, model: Model, warm_s: float) -> None:
         engine = self._config.managed_engine(engine_name)
@@ -579,8 +611,11 @@ class NodeService:
 
     async def _recover_locked(self, reason: str, failed: tuple[str, str]) -> None:
         """After a failed activation, stop the engine and try the default model once."""
-        with contextlib.suppress(ProcessError):
+        try:
             await self._stop_child_locked()
+        except ProcessError as exc:
+            self._stop_failed(exc)
+            return
         self._clear_holder()
         self._last_error = reason
         default = self._default_pair()
