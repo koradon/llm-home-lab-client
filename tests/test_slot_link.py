@@ -239,6 +239,38 @@ def test_link_created_while_a_sample_is_fetching_survives_that_sample(tmp_path: 
     assert status["external_load"] is False
 
 
+def test_link_created_during_a_fetch_that_shows_its_slot_busy_is_not_foreign(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[SlotLink | None, dict[str, Any]]:
+        async with running_node(config) as node:
+            real_fetch = fetch_json
+            pending = [True]
+            linked: list[SlotLink | None] = []
+
+            async def fetch_and_link(session: aiohttp.ClientSession, url: str) -> Any:
+                result = await real_fetch(session, url)
+                if pending:
+                    pending.clear()
+                    await _set_foreign(_engine_port(node), [])
+                    linked.append(await node.link_slot())
+                return result
+
+            await _set_foreign(_engine_port(node), [0])
+            with patch.object(node_module, "fetch_json", fetch_and_link):
+                await node.sample_telemetry()
+            status = node.status()
+            await _set_foreign(_engine_port(node), [])
+        return linked[0], status
+
+    link, status = asyncio.run(scenario())
+
+    assert link is not None
+    assert link.slot_id == 0
+    assert status["foreign_in_flight"] == 0
+    assert status["external_load"] is False
+
+
 def test_sample_fetch_that_outlives_an_engine_stop_writes_no_engine_values(tmp_path: Path) -> None:
     config = make_config(tmp_path)
 
