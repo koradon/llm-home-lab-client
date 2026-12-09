@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -9,7 +10,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from llm_home_lab_client.contract import load_contract, validate_response_body
 from llm_home_lab_client.node import NodeService
 from llm_home_lab_client.proxy import create_app
-from tests.support import SECOND_MODEL, SLOW_MODEL, make_config, running_node
+from tests.support import SECOND_MODEL, SLOW_MODEL, free_port, make_config, running_node
 
 DOCUMENT = load_contract()
 TOKEN = "shared-test-token"
@@ -104,6 +105,18 @@ def test_switch_with_an_invalid_body_is_refused_with_400(tmp_path: Path) -> None
 
     assert status == 400
     assert body["error"]["code"] == "invalid_request"
+    validate_response_body(DOCUMENT, "/v1/node/switch", "post", "400", body)
+
+
+def test_release_with_an_invalid_body_is_refused_with_400(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post("/v1/node/release", json={"force": True}, headers=AUTH)
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 400
+    validate_response_body(DOCUMENT, "/v1/node/release", "post", "400", body)
 
 
 def test_switch_to_an_unknown_model_is_404_with_an_error_body(tmp_path: Path) -> None:
@@ -153,12 +166,27 @@ def test_passthrough_is_refused_with_503_while_the_node_switches(tmp_path: Path)
         )
         during = await client.get("/props", headers=AUTH)
         during_status = during.status
+        during_body = await during.json()
         await node.settle()
         after = await client.get("/props", headers=AUTH)
-        return during_status, after.status, node.state
+        return during_status, during_body, after.status, node.state
 
-    during, after, state = asyncio.run(_with_client(tmp_path, scenario))
+    during, body, after, state = asyncio.run(_with_client(tmp_path, scenario))
 
     assert during == 503
+    validate_response_body(DOCUMENT, "/props", "get", "503", body)
     assert after == 200
     assert state == "ready"
+
+
+def test_engine_that_cannot_be_reached_is_502_with_an_error_body(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        with patch.object(node, "begin_request", return_value=free_port()):
+            resp = await client.get("/props", headers=AUTH)
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 502
+    assert body["error"]["code"] == "engine_unreachable"
+    validate_response_body(DOCUMENT, "/props", "get", "502", body)

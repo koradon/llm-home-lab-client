@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -209,10 +210,10 @@ def test_release_without_a_holder_is_204(tmp_path: Path) -> None:
 def test_drain_timeout_keeps_the_current_model_serving(tmp_path: Path) -> None:
     async def scenario() -> tuple[dict[str, Any], str | None]:
         async with running_node(make_config(tmp_path)) as node:
-            node.begin_request()
+            node.begin_request(True)
             _switch(node, SECOND_MODEL, drain_timeout_s=1)
             await node.settle()
-            node.end_request()
+            node.end_request(True)
             return node.status(), node.last_error
 
     status, last_error = asyncio.run(scenario())
@@ -268,10 +269,10 @@ def test_passive_telemetry_reports_foreign_load_apart_from_lab_requests(tmp_path
         async with running_node(config) as node:
             await node.sample_telemetry()
             before = node.status()
-            node.begin_request()
+            node.begin_request(True)
             await node.sample_telemetry()
             during = node.status()
-            node.end_request()
+            node.end_request(True)
             return before, during
 
     before, during = asyncio.run(scenario())
@@ -281,6 +282,77 @@ def test_passive_telemetry_reports_foreign_load_apart_from_lab_requests(tmp_path
     assert before["external_load"] is True
     assert during["lab_in_flight"] == 1
     assert during["foreign_in_flight"] == 2
+
+
+def test_non_slot_requests_are_not_counted_as_lab_load(tmp_path: Path) -> None:
+    async def scenario() -> dict[str, Any]:
+        config = make_config(tmp_path, llama_extra=("--busy", "3"))
+        async with running_node(config) as node:
+            node.begin_request(False)
+            await node.sample_telemetry()
+            during = node.status()
+            node.end_request(False)
+            return during
+
+    during = asyncio.run(scenario())
+
+    assert during["lab_in_flight"] == 0
+    assert during["foreign_in_flight"] == 3
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("/no/such/llama-server", "--port", "{port}"),
+        ("sh", "-c", "echo {no_such_placeholder}"),
+    ],
+)
+def test_an_engine_that_cannot_start_ends_in_error_not_switching(
+    tmp_path: Path, command: tuple[str, ...]
+) -> None:
+    config = make_config(tmp_path)
+    engine = replace(config.engines["llama-cpp"], command=command)
+    broken = replace(config, engines={**config.engines, "llama-cpp": engine})
+
+    async def scenario() -> tuple[str, str | None, int]:
+        async with running_node(broken) as node:
+            with pytest.raises(NodeError) as raised:
+                node.begin_request(True)
+            return node.state, node.last_error, raised.value.status
+
+    state, last_error, status = asyncio.run(scenario())
+
+    assert state == "error"
+    assert last_error is not None
+    assert status == 503
+
+
+def test_a_cold_load_longer_than_the_ttl_is_not_reverted(tmp_path: Path) -> None:
+    clock = FakeClock()
+    config = make_config(tmp_path, llama_extra=("--ready-after", "1.0"))
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(config, clock=clock) as node:
+            node.switch(
+                engine="llama-cpp",
+                model=SECOND_MODEL,
+                holder=HOLDER,
+                ttl_s=1,
+                drain_timeout_s=None,
+                warmup_timeout_s=None,
+            )
+            await asyncio.sleep(0.2)
+            clock.advance(5)
+            node.status()
+            await node.settle()
+            return node.status()
+
+    status = asyncio.run(scenario())
+
+    assert status["active_model"] == SECOND_MODEL
+    assert status["state"] == "ready"
+    assert status["holder"] == HOLDER
+    assert status["holder_expires_at"] == _expires(clock, 1)
 
 
 def test_catalog_change_announces_the_new_revision(tmp_path: Path) -> None:
@@ -310,7 +382,7 @@ def test_passthrough_is_refused_with_503_when_no_engine_serves(tmp_path: Path) -
     async def scenario() -> int:
         async with running_node(make_config(tmp_path), boot=False) as node:
             with pytest.raises(NodeError) as raised:
-                node.begin_request()
+                node.begin_request(True)
             return raised.value.status
 
     assert asyncio.run(scenario()) == 503

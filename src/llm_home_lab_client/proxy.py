@@ -17,8 +17,9 @@ from jsonschema import ValidationError
 from llm_home_lab_client.contract import validate_request_body
 from llm_home_lab_client.node import NodeError, NodeService, error_body
 
+CHAT_PATH = "/v1/chat/completions"
 PASSTHROUGH_ROUTES: tuple[tuple[str, str], ...] = (
-    ("POST", "/v1/chat/completions"),
+    ("POST", CHAT_PATH),
     ("GET", "/props"),
     ("GET", "/models"),
     ("GET", "/slots"),
@@ -166,8 +167,9 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
     if (denied := _denied(request)) is not None:
         return denied
     node = _node(request)
+    occupies_slot = request.path == CHAT_PATH
     try:
-        port = node.begin_request()
+        port = node.begin_request(occupies_slot)
     except NodeError as exc:
         return _node_error(exc)
     try:
@@ -175,7 +177,7 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
     except aiohttp.ClientError as exc:
         return web.json_response(error_body("engine_unreachable", str(exc)), status=502)
     finally:
-        node.end_request()
+        node.end_request(occupies_slot)
 
 
 async def _forward(request: web.Request, port: int) -> web.StreamResponse:

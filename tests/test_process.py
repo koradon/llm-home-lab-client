@@ -122,6 +122,29 @@ def test_run_command_timeout_kills_the_group_and_reports_it() -> None:
     assert result.returncode is None
 
 
+def test_cancelling_run_command_kills_the_command(tmp_path: Path) -> None:
+    pid_file = tmp_path / "pid"
+    script = (
+        f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    )
+
+    async def scenario() -> int:
+        task = asyncio.create_task(run_command([sys.executable, "-c", script], 30))
+        while not pid_file.exists() or not pid_file.read_text():
+            await asyncio.sleep(0.02)
+        pid = int(pid_file.read_text())
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return pid
+
+    pid = asyncio.run(scenario())
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
 def test_cleanup_after_a_crash_kills_the_grandchild_that_held_the_port(tmp_path: Path) -> None:
     port = free_port()
     pid_file = tmp_path / "grandchild.pid"

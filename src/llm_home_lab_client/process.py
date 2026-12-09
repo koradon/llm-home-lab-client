@@ -93,6 +93,9 @@ async def run_command(argv: Sequence[str], timeout_s: float) -> CommandResult:
     except TimeoutError:
         await kill_group(proc, grace_s=5.0)
         return CommandResult(returncode=None, stdout="", timed_out=True)
+    except asyncio.CancelledError:
+        await kill_group(proc, grace_s=5.0)
+        raise
     return CommandResult(
         returncode=proc.returncode, stdout=output.decode(errors="replace"), timed_out=False
     )
@@ -168,9 +171,12 @@ class ManagedProcess:
         if self._proc is not None:
             raise ProcessError("process already started")
         await wait_port_free(self._port, 0.0)
-        self._proc = await asyncio.create_subprocess_exec(
-            *self._argv, stdin=subprocess.DEVNULL, start_new_session=True
-        )
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *self._argv, stdin=subprocess.DEVNULL, start_new_session=True
+            )
+        except OSError as exc:
+            raise ProcessError(f"cannot start {self._argv[0]}: {exc}") from exc
         self._exit = asyncio.create_task(self._proc.wait())
 
     async def wait_exit(self) -> int:

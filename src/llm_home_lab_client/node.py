@@ -205,17 +205,22 @@ class NodeService:
             raise NodeError(409, "transition_in_progress", "a transition is in progress")
 
         ttl = ttl_s or self._config.policy.default_holder_ttl_s
-        self._holder_expires = self._now() + timedelta(seconds=ttl)
         if self._holder == holder and self._state == "ready" and self._serving(engine, model):
+            self._holder_expires = self._now() + timedelta(seconds=ttl)
             return 200, self.status()
 
         self._holder = holder
+        self._holder_expires = None
         policy = self._config.policy
         drain = drain_timeout_s or policy.drain_timeout_s
         warm = warmup_timeout_s or self._warm_timeout(target)
         self._state = "draining"
         self._set_stage("drain")
-        self._spawn(self._transition(engine, target, float(drain), float(warm)))
+        self._spawn(
+            self._transition(
+                engine, target, float(drain), float(warm), holder=holder, ttl_s=ttl
+            )
+        )
         return 202, self.status()
 
     def release(self, *, holder: str, force: bool) -> int:
@@ -242,16 +247,18 @@ class NodeService:
 
     # ----- proxy hooks -----------------------------------------------------------------
 
-    def begin_request(self) -> int:
-        """Count a passthrough request and return the serving engine's port."""
+    def begin_request(self, occupies_slot: bool) -> int:
+        """Return the serving engine's port; count the request only when it occupies a slot."""
         engine = self._engine
         if self._state != "ready" or engine is None or not self._child_running():
             raise NodeError(503, "engine_unavailable", f"node is {self._state}")
-        self._lab_in_flight += 1
+        if occupies_slot:
+            self._lab_in_flight += 1
         return self._config.managed_engine(engine).port
 
-    def end_request(self) -> None:
-        self._lab_in_flight -= 1
+    def end_request(self, occupies_slot: bool) -> None:
+        if occupies_slot:
+            self._lab_in_flight -= 1
 
     # ----- passive telemetry -----------------------------------------------------------
 
@@ -362,12 +369,23 @@ class NodeService:
 
     # ----- internals: transitions ------------------------------------------------------
 
-    async def _transition(self, engine: str, model: Model, drain_s: float, warm_s: float) -> None:
+    async def _transition(
+        self,
+        engine: str,
+        model: Model,
+        drain_s: float,
+        warm_s: float,
+        *,
+        holder: str | None = None,
+        ttl_s: int = 0,
+    ) -> None:
         async with self._lock:
             if self._serving(engine, model.id):
                 self._state = "ready"
             else:
                 await self._switch_locked(engine, model, drain_s, warm_s)
+            if holder is not None and self._holder == holder and self._state == "ready":
+                self._holder_expires = self._now() + timedelta(seconds=ttl_s)
             self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
@@ -385,7 +403,7 @@ class NodeService:
         await self._activate_locked(engine, model, warm_s)
 
     async def _drain_locked(self, timeout_s: float) -> None:
-        """Wait for passthrough requests to finish. New ones are refused while draining."""
+        """Wait for slot-occupying requests to finish. New ones are refused while draining."""
         self._state = "draining"
         self._set_stage("drain")
         loop = asyncio.get_running_loop()
@@ -412,17 +430,21 @@ class NodeService:
 
     async def _start_locked(self, engine_name: str, model: Model, warm_s: float) -> None:
         engine = self._config.managed_engine(engine_name)
-        argv = build_argv(engine, model)
+        try:
+            argv = build_argv(engine, model)
+            port = engine.port
+        except (LookupError, ValueError, AttributeError) as exc:
+            raise ProcessError(f"engine {engine_name} has a bad command template: {exc}") from exc
         if not argv:
             raise ProcessError(f"engine {engine_name} has no command configured")
         self._generation += 1
-        child = ManagedProcess(argv, port=engine.port)
+        child = ManagedProcess(argv, port=port)
         self._child = child
         self._set_stage("load")
         await child.start()
         self._track_watcher(child, self._generation)
         self._set_stage("warmup")
-        url = f"{LOCAL_BASE.format(port=engine.port)}{engine.ready_path}"
+        url = f"{LOCAL_BASE.format(port=port)}{engine.ready_path}"
         await child.wait_ready(url, warm_s)
         self._engine = engine_name
         self._model = model.id
