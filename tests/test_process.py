@@ -24,6 +24,55 @@ def _fake(port: int, *extra: str) -> list[str]:
     return [sys.executable, str(FAKE_ENGINE), "--port", str(port), *extra]
 
 
+def test_a_retry_after_a_port_timeout_waits_for_the_port_before_returning(tmp_path: Path) -> None:
+    port = free_port()
+    child = ManagedProcess(
+        [sys.executable, "-c", "import time; time.sleep(60)"], port=port, port_wait_s=1.5
+    )
+    survivor_code = (
+        "import socket, time\n"
+        "s = socket.socket()\n"
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        f"s.bind(('127.0.0.1', {port}))\n"
+        "s.listen()\n"
+        "time.sleep(60)\n"
+    )
+
+    async def scenario() -> tuple[bool, bool]:
+        await child.start()
+        survivor = subprocess.Popen(
+            [sys.executable, "-c", survivor_code], start_new_session=True
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise
+                    await asyncio.sleep(0.05)
+            with pytest.raises(ProcessError):
+                await child.stop()
+            retry = asyncio.ensure_future(child.stop())
+            await asyncio.sleep(0.3)
+            waited = not retry.done()
+            survivor.kill()
+            survivor.wait()
+            await retry
+            return waited, True
+        finally:
+            if survivor.poll() is None:
+                survivor.kill()
+                survivor.wait()
+
+    waited, returned = asyncio.run(scenario())
+
+    assert waited is True
+    assert returned is True
+
+
 def test_stop_kills_a_grandchild_and_frees_the_port(tmp_path: Path) -> None:
     port = free_port()
     pid_file = tmp_path / "grandchild.pid"

@@ -15,7 +15,7 @@ from llm_home_lab_client.contract import load_contract
 from llm_home_lab_client.node import NodeService, SlotLink
 from llm_home_lab_client.process import fetch_json
 from llm_home_lab_client.proxy import create_app
-from tests.support import make_config, running_node
+from tests.support import SECOND_MODEL, make_config, running_node, settle
 
 DOCUMENT = load_contract()
 TOKEN = "slot-link-token"
@@ -301,6 +301,39 @@ def test_a_lab_link_that_ends_during_the_slots_fetch_still_covers_its_slot(tmp_p
     assert link.task_id is not None
     assert status["foreign_in_flight"] == 0
     assert status["external_load"] is False
+
+
+def test_a_link_chosen_while_the_engine_is_switched_away_is_not_left_behind(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[SlotLink | None, bool]:
+        async with running_node(config) as node:
+            real_fetch = fetch_json
+            pending = [True]
+
+            async def fetch_then_switch(session: aiohttp.ClientSession, url: str) -> Any:
+                result = await real_fetch(session, url)
+                if pending:
+                    pending.clear()
+                    node.switch(
+                        engine="llama-cpp",
+                        model=SECOND_MODEL,
+                        holder="gateway",
+                        ttl_s=None,
+                        drain_timeout_s=None,
+                        warmup_timeout_s=None,
+                    )
+                    await settle(node)
+                return result
+
+            with patch.object(node_module, "fetch_json", fetch_then_switch):
+                link = await node.link_slot()
+            return link, node.state == "ready"
+
+    link, ready = asyncio.run(scenario())
+
+    assert link is None
+    assert ready is True
 
 
 def test_sample_fetch_that_outlives_an_engine_stop_writes_no_engine_values(tmp_path: Path) -> None:

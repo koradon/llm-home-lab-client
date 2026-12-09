@@ -298,7 +298,10 @@ class NodeService:
         if engine is None or not self._child_running():
             return None
         port = self._config.managed_engine(engine).port
+        generation = self._generation
         slots = await fetch_json(self._session, f"{LOCAL_BASE.format(port=port)}/slots")
+        if generation != self._generation or not self._child_running():
+            return None
         if not isinstance(slots, list):
             return None
         taken = {link.slot_id for link in self._links}
