@@ -19,7 +19,8 @@ async def run_brew_update(
 ) -> str:
     """Run the update within ``timeout_s``. Returns ``ok``, ``failed`` or ``timeout``.
 
-    Never raises: a brew problem must not keep the node from starting.
+    A non-zero exit or timeout is logged and returned rather than raised, so a brew problem does
+    not keep the node from starting.
     """
     result = await runner(argv, timeout_s)
     if result.timed_out:

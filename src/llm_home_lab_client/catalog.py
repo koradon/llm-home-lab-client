@@ -203,9 +203,7 @@ def read_trained_context(path: Path) -> int | None:
     return None
 
 
-def _option(
-    section: Mapping[str, str], defaults: Mapping[str, str], *names: str
-) -> str | None:
+def _option(section: Mapping[str, str], defaults: Mapping[str, str], *names: str) -> str | None:
     for source in (section, defaults):
         for name in names:
             if name in source:
