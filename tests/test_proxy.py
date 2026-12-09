@@ -1,0 +1,164 @@
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from llm_home_lab_client.contract import load_contract, validate_response_body
+from llm_home_lab_client.node import NodeService
+from llm_home_lab_client.proxy import create_app
+from tests.support import SECOND_MODEL, SLOW_MODEL, make_config, running_node
+
+DOCUMENT = load_contract()
+TOKEN = "shared-test-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+SLOW_EXTRA = ("--slow-model", SLOW_MODEL)
+
+
+async def _with_client(tmp_path: Path, scenario: Any) -> Any:
+    config = make_config(tmp_path, llama_extra=SLOW_EXTRA)
+    async with running_node(config) as node:
+        app = create_app(node, DOCUMENT, TOKEN)
+        async with TestClient(TestServer(app)) as client:
+            return await scenario(node, client)
+
+
+def test_health_is_public_and_reports_liveness(tmp_path: Path) -> None:
+    async def scenario(
+        node: NodeService, client: TestClient[web.Request, web.Application]
+    ) -> tuple[int, Any]:
+        resp = await client.get("/health")
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 200
+    assert body == {"status": "ok"}
+
+
+def test_node_operations_and_passthrough_refuse_a_missing_or_wrong_bearer(tmp_path: Path) -> None:
+    async def scenario(
+        node: NodeService, client: TestClient[web.Request, web.Application]
+    ) -> list[tuple[int, str]]:
+        results: list[tuple[int, str]] = []
+        for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic x"}):
+            for method, path in (("get", "/v1/node/status"), ("get", "/props")):
+                resp = await client.request(method, path, headers=headers)
+                body = await resp.json()
+                results.append((resp.status, body["error"]["code"]))
+        return results
+
+    results = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert results == [(403, "invalid_bearer")] * 6
+
+
+def test_status_with_the_bearer_matches_the_contract(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.get("/v1/node/status", headers=AUTH)
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 200
+    validate_response_body(DOCUMENT, "/v1/node/status", "get", "200", body)
+
+
+def test_passthrough_rewrites_host_and_does_not_forward_the_bearer(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.get("/props", headers=AUTH)
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 200
+    assert body["host"] == "127.0.0.1"
+    assert body["path"] == "/props"
+    assert body["authorization"] is None
+    assert body["total_slots"] == 8
+
+
+def test_chat_completions_are_forwarded_unchanged(tmp_path: Path) -> None:
+    payload = {"messages": [{"role": "user", "content": "hi"}], "stream": False}
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post("/v1/chat/completions", json=payload, headers=AUTH)
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 200
+    assert json.loads(body["body"]) == payload
+
+
+def test_switch_with_an_invalid_body_is_refused_with_400(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post(
+            "/v1/node/switch", json={"engine": "llama-cpp", "model": SECOND_MODEL}, headers=AUTH
+        )
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 400
+    assert body["error"]["code"] == "invalid_request"
+
+
+def test_switch_to_an_unknown_model_is_404_with_an_error_body(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post(
+            "/v1/node/switch",
+            json={"engine": "llama-cpp", "model": "no-such-model", "holder": "gw"},
+            headers=AUTH,
+        )
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 404
+    assert body["error"]["code"] == "unknown_model"
+
+
+def test_switch_then_release_by_a_wrong_holder_is_403(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        switched = await client.post(
+            "/v1/node/switch",
+            json={"engine": "llama-cpp", "model": SECOND_MODEL, "holder": "gw"},
+            headers=AUTH,
+        )
+        released = await client.post("/v1/node/release", json={"holder": "intruder"}, headers=AUTH)
+        await node.settle()
+        return switched.status, released.status, await released.json()
+
+    switched, released, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert switched == 202
+    assert released == 403
+    assert body["error"]["code"] == "holder_mismatch"
+
+
+def test_passthrough_is_refused_with_503_while_the_node_switches(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        await client.post(
+            "/v1/node/switch",
+            json={
+                "engine": "llama-cpp",
+                "model": SLOW_MODEL,
+                "holder": "gw",
+                "warmup_timeout_s": 2,
+            },
+            headers=AUTH,
+        )
+        during = await client.get("/props", headers=AUTH)
+        during_status = during.status
+        await node.settle()
+        after = await client.get("/props", headers=AUTH)
+        return during_status, after.status, node.state
+
+    during, after, state = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert during == 503
+    assert after == 200
+    assert state == "ready"

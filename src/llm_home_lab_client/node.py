@@ -1,0 +1,503 @@
+"""The node supervisor: one engine serves at a time, behind a holder TTL.
+
+Boot and every expiry or release land on the default engine and model. A switch moves through
+drain, unload, load and warmup. Transitions are serialized by one lock, and a failed transition
+reverts to the default model.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Callable, Coroutine
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from time import monotonic
+from typing import Any
+
+import aiohttp
+
+from llm_home_lab_client.catalog import Catalog, Model, build_catalog
+from llm_home_lab_client.config import EngineConfig, NodeConfig
+from llm_home_lab_client.process import POLL_S, Backoff, ManagedProcess, ProcessError, fetch_json
+from llm_home_lab_client.telemetry import HostTelemetry
+
+LOG = logging.getLogger(__name__)
+LOCAL_BASE = "http://127.0.0.1:{port}"
+ChangeCallback = Callable[[str], Coroutine[Any, Any, None]]
+
+
+class NodeError(Exception):
+    """A request the node refuses. ``status`` and ``code`` follow the contract's Error shape."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def error_body(code: str, message: str) -> dict[str, Any]:
+    return {"error": {"code": code, "message": message}}
+
+
+def build_argv(engine: EngineConfig, model: Model) -> list[str]:
+    """Fill the engine's command template for one model. Placeholders are the only variables."""
+    values = {
+        "port": str(engine.port),
+        "model": model.id,
+        "model_path": model.model_path,
+        "parallel": str(model.parallel),
+        "context_window": str(model.context_window),
+    }
+    return [part.format(**values) for part in engine.command]
+
+
+def _iso(moment: datetime | None) -> str | None:
+    if moment is None:
+        return None
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class NodeService:
+    """Owns the engine process, the holder, the catalog and the in-flight counters."""
+
+    def __init__(
+        self,
+        config: NodeConfig,
+        *,
+        session: aiohttp.ClientSession,
+        telemetry: HostTelemetry,
+        hardware: dict[str, object],
+        on_catalog_change: ChangeCallback | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        backoff: Backoff | None = None,
+    ) -> None:
+        self._config = config
+        self._session = session
+        self._telemetry = telemetry
+        self._hardware = hardware
+        self._on_catalog_change = on_catalog_change
+        self._clock = clock
+        self._backoff = backoff or Backoff()
+        self._lock = asyncio.Lock()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._watchers: set[asyncio.Task[None]] = set()
+        self._child: ManagedProcess | None = None
+        self._generation = 0
+        self._state = "idle"
+        self._engine: str | None = None
+        self._model: str | None = None
+        self._catalog = Catalog(engines={})
+        self._revision = self._catalog.revision()
+        self._holder: str | None = None
+        self._holder_expires: datetime | None = None
+        self._stage: str | None = None
+        self._stage_started = 0.0
+        self._lab_in_flight = 0
+        self._foreign_in_flight = 0
+        self._engine_slots: int | None = None
+        self._memory_pressure = "normal"
+        self._swap_used_mb = 0
+        self._last_error: str | None = None
+
+    # ----- read-only views -------------------------------------------------------------
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    @property
+    def catalog_revision(self) -> str:
+        return self._revision
+
+    def status(self) -> dict[str, Any]:
+        self.expire_holder()
+        return {
+            "contract_version": self._config.contract_version,
+            "catalog_revision": self._revision,
+            "state": self._state,
+            "ready": self._state == "ready",
+            "active_engine": self._engine,
+            "active_model": self._model,
+            "engine_total_slots": self._total_slots(),
+            "lab_in_flight": self._lab_in_flight,
+            "foreign_in_flight": self._foreign_in_flight,
+            "external_load": self._foreign_in_flight > 0,
+            "memory_pressure": self._memory_pressure,
+            "swap_used_mb": self._swap_used_mb,
+            "holder": self._holder,
+            "holder_expires_at": _iso(self._holder_expires),
+            "transition": self._transition_body(),
+        }
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "contract_version": self._config.contract_version,
+            "catalog_revision": self._revision,
+            "node_id": self._config.node_id,
+            "hardware": self._hardware,
+            "policy": asdict(self._config.policy),
+            "engines": [
+                {
+                    "name": engine.name,
+                    "kind": engine.kind,
+                    "models": [m.to_contract() for m in self._catalog.engines.get(name, ())],
+                }
+                for name, engine in self._config.engines.items()
+            ],
+        }
+
+    # ----- startup and catalog ---------------------------------------------------------
+
+    async def refresh_catalog(self, *, announce_change: bool) -> None:
+        catalog = await build_catalog(self._config, self._session, (self._engine, self._model))
+        revision = catalog.revision()
+        changed = revision != self._revision
+        self._catalog = catalog
+        self._revision = revision
+        if changed and announce_change and self._on_catalog_change is not None:
+            self._spawn(self._on_catalog_change(revision))
+
+    async def boot(self) -> None:
+        """Start the default engine and model. Boot always lands here, never on a held model."""
+        engine, model_id = self._default_pair()
+        async with self._lock:
+            model = self._catalog.find(engine, model_id)
+            if model is None:
+                self._state = "error"
+                self._last_error = f"default model {model_id} is not in the catalog"
+                LOG.error(self._last_error)
+                return
+            await self._activate_locked(engine, model, self._config.policy.cold_warmup_timeout_s)
+            self._clear_stage()
+
+    # ----- node operations -------------------------------------------------------------
+
+    def switch(
+        self,
+        *,
+        engine: str,
+        model: str,
+        holder: str,
+        ttl_s: int | None,
+        drain_timeout_s: int | None,
+        warmup_timeout_s: int | None,
+    ) -> tuple[int, dict[str, Any]]:
+        self.expire_holder()
+        try:
+            self._config.managed_engine(engine)
+        except KeyError:
+            raise NodeError(404, "unknown_engine", f"engine {engine!r} is not known") from None
+        target = self._catalog.find(engine, model)
+        if target is None:
+            raise NodeError(404, "unknown_model", f"model {model!r} is not known to {engine!r}")
+        if not target.weights_present:
+            raise NodeError(412, "weights_missing", f"weights for {model!r} are not present")
+        if self._holder is not None and self._holder != holder:
+            raise NodeError(409, "held_by_other", f"node is held by {self._holder!r}")
+        if self._lock.locked():
+            raise NodeError(409, "transition_in_progress", "a transition is in progress")
+
+        ttl = ttl_s or self._config.policy.default_holder_ttl_s
+        self._holder_expires = self._now() + timedelta(seconds=ttl)
+        if self._holder == holder and self._state == "ready" and self._serving(engine, model):
+            return 200, self.status()
+
+        self._holder = holder
+        policy = self._config.policy
+        drain = drain_timeout_s or policy.drain_timeout_s
+        warm = warmup_timeout_s or self._warm_timeout(target)
+        self._state = "draining"
+        self._set_stage("drain")
+        self._spawn(self._transition(engine, target, float(drain), float(warm)))
+        return 202, self.status()
+
+    def release(self, *, holder: str, force: bool) -> int:
+        """Return 204 when nothing needs to run, 202 when a revert started, 403 on mismatch."""
+        self.expire_holder()
+        if self._holder is None:
+            return 204
+        if self._holder != holder and not force:
+            raise NodeError(403, "holder_mismatch", "holder does not match and force is not set")
+        self._clear_holder()
+        if self._state == "ready" and self._serving(*self._default_pair()):
+            return 204
+        self._schedule_revert()
+        return 202
+
+    def expire_holder(self) -> None:
+        """Clear a holder whose TTL has passed and return the node to the default model."""
+        if self._holder_expires is None or self._now() < self._holder_expires:
+            return
+        LOG.info("holder %s expired; returning to the default model", self._holder)
+        self._clear_holder()
+        if not (self._state == "ready" and self._serving(*self._default_pair())):
+            self._schedule_revert()
+
+    # ----- proxy hooks -----------------------------------------------------------------
+
+    def begin_request(self) -> int:
+        """Count a passthrough request and return the serving engine's port."""
+        engine = self._engine
+        if self._state != "ready" or engine is None or not self._child_running():
+            raise NodeError(503, "engine_unavailable", f"node is {self._state}")
+        self._lab_in_flight += 1
+        return self._config.managed_engine(engine).port
+
+    def end_request(self) -> None:
+        self._lab_in_flight -= 1
+
+    # ----- passive telemetry -----------------------------------------------------------
+
+    async def sample_telemetry(self) -> None:
+        """Read host memory and the engine's slot list. Read-only; never blocks a request."""
+        host = await self._telemetry.sample()
+        self._memory_pressure = host.memory_pressure
+        self._swap_used_mb = host.swap_used_mb
+        if self._state != "ready" or self._engine is None or not self._child_running():
+            self._engine_slots = None
+            self._foreign_in_flight = 0
+            return
+        port = self._config.managed_engine(self._engine).port
+        slots = await fetch_json(self._session, f"{LOCAL_BASE.format(port=port)}/slots")
+        if not isinstance(slots, list):
+            self._engine_slots = None
+            self._foreign_in_flight = 0
+            return
+        self._engine_slots = len(slots)
+        busy = sum(1 for slot in slots if isinstance(slot, dict) and slot.get("is_processing"))
+        self._foreign_in_flight = max(0, busy - self._lab_in_flight)
+
+    # ----- lifecycle -------------------------------------------------------------------
+
+    async def settle(self) -> None:
+        """Wait until every scheduled transition has finished. Used by tests and shutdown."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+    async def shutdown(self) -> None:
+        for task in [*self._tasks, *self._watchers]:
+            task.cancel()
+        async with self._lock:
+            await self._stop_child_locked()
+
+    # ----- internals: state helpers ----------------------------------------------------
+
+    def _now(self) -> datetime:
+        return self._clock()
+
+    def _default_pair(self) -> tuple[str, str]:
+        return self._config.policy.default_engine, self._config.policy.default_model
+
+    def _child_running(self) -> bool:
+        return self._child is not None and self._child.is_running()
+
+    def _serving(self, engine: str, model_id: str) -> bool:
+        return self._engine == engine and self._model == model_id and self._child_running()
+
+    def _warm_timeout(self, model: Model) -> float:
+        policy = self._config.policy
+        return float(
+            policy.warm_switch_timeout_s
+            if model.presence == "hot"
+            else policy.cold_warmup_timeout_s
+        )
+
+    def _total_slots(self) -> int | None:
+        if self._engine is None:
+            return None
+        if self._engine_slots is not None:
+            return self._engine_slots
+        model = self._catalog.find(self._engine, self._model or "")
+        return model.parallel if model is not None else None
+
+    def _transition_body(self) -> dict[str, Any] | None:
+        if self._stage is None:
+            return None
+        return {"stage": self._stage, "elapsed_s": round(monotonic() - self._stage_started, 3)}
+
+    def _set_stage(self, stage: str) -> None:
+        self._stage = stage
+        self._stage_started = monotonic()
+
+    def _clear_stage(self) -> None:
+        self._stage = None
+
+    def _clear_holder(self) -> None:
+        self._holder = None
+        self._holder_expires = None
+
+    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        task: asyncio.Task[None] = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            LOG.error("node task failed", exc_info=task.exception())
+
+    def _schedule_revert(self) -> None:
+        engine, model_id = self._default_pair()
+        model = self._catalog.find(engine, model_id)
+        if model is None:
+            self._last_error = f"default model {model_id} is not in the catalog"
+            LOG.error(self._last_error)
+            return
+        self._state = "releasing"
+        self._spawn(
+            self._transition(
+                engine,
+                model,
+                float(self._config.policy.drain_timeout_s),
+                float(self._warm_timeout(model)),
+            )
+        )
+
+    # ----- internals: transitions ------------------------------------------------------
+
+    async def _transition(self, engine: str, model: Model, drain_s: float, warm_s: float) -> None:
+        async with self._lock:
+            if self._serving(engine, model.id):
+                self._state = "ready"
+            else:
+                await self._switch_locked(engine, model, drain_s, warm_s)
+            self._clear_stage()
+        await self.refresh_catalog(announce_change=True)
+
+    async def _switch_locked(
+        self, engine: str, model: Model, drain_s: float, warm_s: float
+    ) -> None:
+        try:
+            await self._drain_locked(drain_s)
+        except ProcessError as exc:
+            LOG.warning("switch to %s/%s abandoned: %s", engine, model.id, exc)
+            self._last_error = str(exc)
+            self._clear_holder()
+            self._state = "ready" if self._child_running() else "error"
+            return
+        await self._activate_locked(engine, model, warm_s)
+
+    async def _drain_locked(self, timeout_s: float) -> None:
+        """Wait for passthrough requests to finish. New ones are refused while draining."""
+        self._state = "draining"
+        self._set_stage("drain")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while self._lab_in_flight > 0:
+            if loop.time() >= deadline:
+                raise ProcessError(
+                    f"drain timed out after {timeout_s:g}s with "
+                    f"{self._lab_in_flight} requests in flight"
+                )
+            await asyncio.sleep(POLL_S)
+
+    async def _activate_locked(self, engine: str, model: Model, warm_s: float) -> None:
+        self._state = "switching"
+        try:
+            await self._stop_child_locked()
+            await self._start_locked(engine, model, warm_s)
+        except ProcessError as exc:
+            LOG.error("activating %s/%s failed: %s", engine, model.id, exc)
+            await self._recover_locked(str(exc), failed=(engine, model.id))
+            return
+        self._state = "ready"
+        self._last_error = None
+
+    async def _start_locked(self, engine_name: str, model: Model, warm_s: float) -> None:
+        engine = self._config.managed_engine(engine_name)
+        argv = build_argv(engine, model)
+        if not argv:
+            raise ProcessError(f"engine {engine_name} has no command configured")
+        self._generation += 1
+        child = ManagedProcess(argv, port=engine.port)
+        self._child = child
+        self._set_stage("load")
+        await child.start()
+        self._track_watcher(child, self._generation)
+        self._set_stage("warmup")
+        url = f"{LOCAL_BASE.format(port=engine.port)}{engine.ready_path}"
+        await child.wait_ready(url, warm_s)
+        self._engine = engine_name
+        self._model = model.id
+        self._backoff.reset()
+
+    async def _stop_child_locked(self) -> None:
+        self._generation += 1
+        child, self._child = self._child, None
+        self._engine = None
+        self._model = None
+        self._engine_slots = None
+        self._foreign_in_flight = 0
+        if child is None:
+            return
+        self._set_stage("unload")
+        await child.stop()
+
+    async def _recover_locked(self, reason: str, failed: tuple[str, str]) -> None:
+        """After a failed activation, stop the engine and try the default model once."""
+        with contextlib.suppress(ProcessError):
+            await self._stop_child_locked()
+        self._clear_holder()
+        self._last_error = reason
+        default = self._default_pair()
+        model = self._catalog.find(*default)
+        if model is None or failed == default:
+            self._state = "error"
+            return
+        try:
+            await self._start_locked(
+                default[0], model, float(self._config.policy.cold_warmup_timeout_s)
+            )
+        except ProcessError as exc:
+            with contextlib.suppress(ProcessError):
+                await self._stop_child_locked()
+            self._state = "error"
+            self._last_error = f"{reason}; default revert failed: {exc}"
+            LOG.error(self._last_error)
+            return
+        self._state = "ready"
+
+    # ----- internals: crash supervision ------------------------------------------------
+
+    def _track_watcher(self, child: ManagedProcess, generation: int) -> None:
+        task: asyncio.Task[None] = asyncio.create_task(self._watch_child(child, generation))
+        self._watchers.add(task)
+        task.add_done_callback(self._watchers.discard)
+
+    async def _watch_child(self, child: ManagedProcess, generation: int) -> None:
+        """Mark an unexpected exit as an error, then restart the default after a backoff."""
+        code = await child.wait_exit()
+        with contextlib.suppress(ProcessError):
+            await child.cleanup_group()
+        async with self._lock:
+            if generation != self._generation:
+                return
+            LOG.error("engine process exited with code %s", code)
+            self._generation += 1
+            expected = self._generation
+            self._child = None
+            self._engine = None
+            self._model = None
+            self._engine_slots = None
+            self._foreign_in_flight = 0
+            self._state = "error"
+            self._last_error = f"engine exited with code {code}"
+        await asyncio.sleep(self._backoff.next_delay())
+        async with self._lock:
+            if expected != self._generation:
+                return
+            engine, model_id = self._default_pair()
+            model = self._catalog.find(engine, model_id)
+            if model is None:
+                return
+            await self._activate_locked(
+                engine, model, float(self._config.policy.cold_warmup_timeout_s)
+            )
+            self._clear_stage()

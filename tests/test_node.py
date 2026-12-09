@@ -1,0 +1,316 @@
+import asyncio
+from collections.abc import Callable
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from llm_home_lab_client.contract import load_contract, validate_response_body
+from llm_home_lab_client.node import NodeError, NodeService
+from llm_home_lab_client.process import Backoff
+from tests.support import (
+    DEFAULT_MODEL,
+    MISSING_MODEL,
+    SECOND_MODEL,
+    SLOW_MODEL,
+    FakeClock,
+    make_config,
+    running_node,
+)
+
+DOCUMENT = load_contract()
+HOLDER = "lab-gateway"
+SLOW_EXTRA = ("--slow-model", SLOW_MODEL)
+
+
+def _expires(clock: FakeClock, ttl_s: int) -> str:
+    return (clock.now + timedelta(seconds=ttl_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _switch(
+    node: NodeService,
+    model: str,
+    *,
+    holder: str = HOLDER,
+    engine: str = "llama-cpp",
+    drain_timeout_s: int | None = None,
+    warmup_timeout_s: int | None = None,
+) -> tuple[int, dict[str, Any]]:
+    return node.switch(
+        engine=engine,
+        model=model,
+        holder=holder,
+        ttl_s=None,
+        drain_timeout_s=drain_timeout_s,
+        warmup_timeout_s=warmup_timeout_s,
+    )
+
+
+async def _wait_for(predicate: Callable[[], bool], timeout_s: float = 10.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition was not reached in time")
+        await asyncio.sleep(0.02)
+
+
+def test_boot_lands_on_the_default_model_with_the_preset_slot_count(tmp_path: Path) -> None:
+    async def scenario() -> dict[str, Any]:
+        async with running_node(make_config(tmp_path)) as node:
+            await node.sample_telemetry()
+            return node.status()
+
+    status = asyncio.run(scenario())
+
+    assert status["state"] == "ready"
+    assert status["active_engine"] == "llama-cpp"
+    assert status["active_model"] == DEFAULT_MODEL
+    assert status["engine_total_slots"] == 8
+    assert status["holder"] is None
+
+
+def test_status_and_capabilities_validate_against_the_contract(tmp_path: Path) -> None:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        async with running_node(make_config(tmp_path)) as node:
+            await node.sample_telemetry()
+            return node.status(), node.capabilities()
+
+    status, capabilities = asyncio.run(scenario())
+
+    validate_response_body(DOCUMENT, "/v1/node/status", "get", "200", status)
+    validate_response_body(DOCUMENT, "/v1/node/capabilities", "get", "200", capabilities)
+
+
+def test_switch_moves_to_the_requested_model_and_holds_it(tmp_path: Path) -> None:
+    async def scenario() -> tuple[int, dict[str, Any], dict[str, Any], FakeClock]:
+        clock = FakeClock()
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            code, accepted = _switch(node, SECOND_MODEL)
+            await node.settle()
+            return code, accepted, node.status(), clock
+
+    code, accepted, status, clock = asyncio.run(scenario())
+
+    assert code == 202
+    validate_response_body(DOCUMENT, "/v1/node/switch", "post", "202", accepted)
+    assert status["active_model"] == SECOND_MODEL
+    assert status["state"] == "ready"
+    assert status["holder"] == HOLDER
+    assert status["holder_expires_at"] == _expires(clock, 180)
+
+
+def test_same_holder_on_the_same_model_renews_the_ttl_with_200(tmp_path: Path) -> None:
+    async def scenario() -> tuple[int, dict[str, Any], FakeClock]:
+        clock = FakeClock()
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await node.settle()
+            clock.advance(60)
+            code, renewed = _switch(node, SECOND_MODEL)
+            return code, renewed, clock
+
+    code, renewed, clock = asyncio.run(scenario())
+
+    assert code == 200
+    assert renewed["holder_expires_at"] == _expires(clock, 180)
+
+
+def test_another_holder_is_refused_with_409(tmp_path: Path) -> None:
+    async def scenario() -> int:
+        async with running_node(make_config(tmp_path)) as node:
+            _switch(node, SECOND_MODEL)
+            await node.settle()
+            with pytest.raises(NodeError) as raised:
+                _switch(node, SECOND_MODEL, holder="someone-else")
+            return raised.value.status
+
+    assert asyncio.run(scenario()) == 409
+
+
+def test_unknown_engine_unknown_model_and_missing_weights_are_refused(tmp_path: Path) -> None:
+    async def scenario() -> list[int]:
+        statuses: list[int] = []
+        cases = [
+            (SECOND_MODEL, "nope"),
+            ("no-such-model", "llama-cpp"),
+            (MISSING_MODEL, "llama-cpp"),
+        ]
+        async with running_node(make_config(tmp_path)) as node:
+            for model, engine in cases:
+                with pytest.raises(NodeError) as raised:
+                    _switch(node, model, engine=engine)
+                statuses.append(raised.value.status)
+        return statuses
+
+    assert asyncio.run(scenario()) == [404, 404, 412]
+
+
+def test_ttl_expiry_returns_the_node_to_the_default_without_a_release(tmp_path: Path) -> None:
+    async def scenario() -> dict[str, Any]:
+        clock = FakeClock()
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await node.settle()
+            clock.advance(181)
+            node.status()
+            await node.settle()
+            return node.status()
+
+    status = asyncio.run(scenario())
+
+    assert status["active_model"] == DEFAULT_MODEL
+    assert status["holder"] is None
+    assert status["holder_expires_at"] is None
+
+
+def test_release_by_another_holder_is_refused_unless_forced(tmp_path: Path) -> None:
+    async def scenario() -> tuple[int, dict[str, Any]]:
+        async with running_node(make_config(tmp_path)) as node:
+            _switch(node, SECOND_MODEL)
+            await node.settle()
+            with pytest.raises(NodeError) as raised:
+                node.release(holder="someone-else", force=False)
+            assert raised.value.status == 403
+            code = node.release(holder="someone-else", force=True)
+            await node.settle()
+            return code, node.status()
+
+    code, status = asyncio.run(scenario())
+
+    assert code == 202
+    assert status["active_model"] == DEFAULT_MODEL
+    assert status["holder"] is None
+
+
+def test_releasing_the_default_model_is_immediate(tmp_path: Path) -> None:
+    async def scenario() -> tuple[int, dict[str, Any]]:
+        async with running_node(make_config(tmp_path)) as node:
+            _switch(node, DEFAULT_MODEL)
+            await node.settle()
+            code = node.release(holder=HOLDER, force=False)
+            return code, node.status()
+
+    code, status = asyncio.run(scenario())
+
+    assert code == 204
+    assert status["holder"] is None
+
+
+def test_release_without_a_holder_is_204(tmp_path: Path) -> None:
+    async def scenario() -> int:
+        async with running_node(make_config(tmp_path)) as node:
+            return node.release(holder="anyone", force=False)
+
+    assert asyncio.run(scenario()) == 204
+
+
+def test_drain_timeout_keeps_the_current_model_serving(tmp_path: Path) -> None:
+    async def scenario() -> tuple[dict[str, Any], str | None]:
+        async with running_node(make_config(tmp_path)) as node:
+            node.begin_request()
+            _switch(node, SECOND_MODEL, drain_timeout_s=1)
+            await node.settle()
+            node.end_request()
+            return node.status(), node.last_error
+
+    status, last_error = asyncio.run(scenario())
+
+    assert status["active_model"] == DEFAULT_MODEL
+    assert status["state"] == "ready"
+    assert status["holder"] is None
+    assert last_error is not None
+    assert "drain timed out" in last_error
+
+
+def test_failed_warmup_reverts_to_the_default_model(tmp_path: Path) -> None:
+    async def scenario() -> tuple[dict[str, Any], str | None]:
+        async with running_node(make_config(tmp_path, llama_extra=SLOW_EXTRA)) as node:
+            _switch(node, SLOW_MODEL, warmup_timeout_s=1)
+            await node.settle()
+            return node.status(), node.last_error
+
+    status, last_error = asyncio.run(scenario())
+
+    assert status["state"] == "ready"
+    assert status["active_model"] == DEFAULT_MODEL
+    assert status["holder"] is None
+    assert last_error is not None
+    assert "not ready after" in last_error
+
+
+def test_engine_crash_is_marked_and_the_default_restarts_after_backoff(tmp_path: Path) -> None:
+    marker = tmp_path / "crash-once"
+    extra = ("--crash-once-file", str(marker), "--exit-after", "0.6")
+
+    async def scenario() -> tuple[str, str | None, str, str | None]:
+        config = make_config(tmp_path, llama_extra=extra)
+        async with running_node(config, backoff=Backoff(base_s=0.5, cap_s=0.5)) as node:
+            booted = node.state
+            await _wait_for(lambda: node.state == "error")
+            error = node.last_error
+            await _wait_for(lambda: node.state == "ready")
+            status = node.status()
+            return booted, error, node.state, status["active_model"]
+
+    booted, error, final_state, active_model = asyncio.run(scenario())
+
+    assert booted == "ready"
+    assert error == "engine exited with code 3"
+    assert final_state == "ready"
+    assert active_model == DEFAULT_MODEL
+
+
+def test_passive_telemetry_reports_foreign_load_apart_from_lab_requests(tmp_path: Path) -> None:
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        config = make_config(tmp_path, llama_extra=("--busy", "3"))
+        async with running_node(config) as node:
+            await node.sample_telemetry()
+            before = node.status()
+            node.begin_request()
+            await node.sample_telemetry()
+            during = node.status()
+            node.end_request()
+            return before, during
+
+    before, during = asyncio.run(scenario())
+
+    assert before["engine_total_slots"] == 8
+    assert before["foreign_in_flight"] == 3
+    assert before["external_load"] is True
+    assert during["lab_in_flight"] == 1
+    assert during["foreign_in_flight"] == 2
+
+
+def test_catalog_change_announces_the_new_revision(tmp_path: Path) -> None:
+    changes: list[str] = []
+
+    async def record(revision: str) -> None:
+        changes.append(revision)
+
+    async def scenario() -> tuple[str, str]:
+        config = make_config(tmp_path)
+        async with running_node(config, on_change=record) as node:
+            initial = node.catalog_revision
+            gemma = config.paths.gguf_cache / "gemma.gguf"
+            with config.paths.models_ini.open("a", encoding="utf-8") as handle:
+                handle.write(f"\n[extra-model]\nmodel = {gemma}\nnp = 1\n")
+            await node.refresh_catalog(announce_change=True)
+            await node.settle()
+            return initial, node.catalog_revision
+
+    initial, final = asyncio.run(scenario())
+
+    assert final != initial
+    assert changes == [final]
+
+
+def test_passthrough_is_refused_with_503_when_no_engine_serves(tmp_path: Path) -> None:
+    async def scenario() -> int:
+        async with running_node(make_config(tmp_path), boot=False) as node:
+            with pytest.raises(NodeError) as raised:
+                node.begin_request()
+            return raised.value.status
+
+    assert asyncio.run(scenario()) == 503

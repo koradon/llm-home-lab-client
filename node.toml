@@ -1,13 +1,27 @@
-# Documentation example only. Every host, address and label here is a generic placeholder.
-# The approved policy numbers below are the same values recorded in contract/openapi-v1.json
-# (GET /v1/node/capabilities, policy). They are not read by any code in this skeleton.
+# Documentation example only. Every host, address, path and command here is a generic placeholder.
+# The policy numbers below are the same values recorded in contract/openapi-v1.json
+# (GET /v1/node/capabilities, policy). src/llm_home_lab_client/config.py reads this file.
+# The bearer token is not stored here: node.token_env names the environment variable holding it.
 
 [node]
 contract_version = "1"
 node_id = "node-a"
 base_url = "http://node-a.example:8081"
-catalog_revision = "example-1"
 launchd_label = "com.example.llm-home-lab-client"
+token_env = "LLM_HOME_LAB_TOKEN"
+brew_timeout_s = 900
+
+[proxy]
+listen_host = "0.0.0.0"
+listen_port = 8081
+
+[gateway]
+url = "http://gateway.example:8080"
+
+[paths]
+models_ini = "/path/to/models.ini"
+gguf_cache = "/path/to/gguf-cache"
+hf_cache = "/path/to/huggingface/hub"
 
 [policy]
 default_engine = "llama-cpp"
@@ -17,9 +31,20 @@ drain_timeout_s = 180
 warm_switch_timeout_s = 300
 cold_warmup_timeout_s = 1200
 
+# Managed engines are launched by the node. {port}, {model}, {model_path}, {parallel} and
+# {context_window} are filled per model. The argv shown is a placeholder: check the flags
+# against the llama-server and splash builds installed on the node.
 [engines.llama-cpp]
 kind = "managed"
 listen = "http://node-a.example:18000"
+ready_path = "/health"
+command = ["llama-server", "--host", "127.0.0.1", "--port", "{port}", "-m", "{model_path}", "--parallel", "{parallel}", "--ctx-size", "{context_window}"]
+
+[engines.splash]
+kind = "managed"
+listen = "http://node-a.example:18081"
+ready_path = "/ready"
+command = ["splash-server", "--host", "127.0.0.1", "--port", "{port}", "--model", "{model}"]
 
 [engines.external]
 kind = "observed"
