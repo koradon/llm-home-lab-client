@@ -81,6 +81,7 @@ async def run(config: NodeConfig, token: str) -> None:
 
         async def expire() -> None:
             node.expire_holder()
+            node.ensure_default()
 
         node = NodeService(
             config,

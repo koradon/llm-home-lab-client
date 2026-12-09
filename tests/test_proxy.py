@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -190,3 +191,29 @@ def test_engine_that_cannot_be_reached_is_502_with_an_error_body(tmp_path: Path)
     assert status == 502
     assert body["error"]["code"] == "engine_unreachable"
     validate_response_body(DOCUMENT, "/props", "get", "502", body)
+
+
+def test_an_engine_that_drops_mid_stream_gets_no_second_status(tmp_path: Path) -> None:
+    async def truncating_engine(request: web.Request) -> web.StreamResponse:
+        reply = web.StreamResponse(status=200, headers={"Content-Length": "100"})
+        await reply.prepare(request)
+        await reply.write(b"x" * 10)
+        request.transport.close()
+        return reply
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        upstream_app = web.Application()
+        upstream_app.router.add_get("/props", truncating_engine)
+        async with TestServer(upstream_app) as upstream:
+            with patch.object(node, "begin_request", return_value=upstream.port):
+                resp = await client.get("/props", headers=AUTH)
+                try:
+                    body = await resp.read()
+                except aiohttp.ClientPayloadError:
+                    body = b""
+        return resp.status, body
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 200
+    assert b"engine_unreachable" not in body

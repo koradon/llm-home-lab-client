@@ -174,8 +174,6 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
         return _node_error(exc)
     try:
         return await _forward(request, port)
-    except aiohttp.ClientError as exc:
-        return web.json_response(error_body("engine_unreachable", str(exc)), status=502)
     finally:
         node.end_request(occupies_slot)
 
@@ -186,9 +184,13 @@ async def _forward(request: web.Request, port: int) -> web.StreamResponse:
     headers["Host"] = UPSTREAM_HOST
     payload = await request.read()
     url = f"http://{UPSTREAM_HOST}:{port}{request.raw_path}"
-    async with session.request(
-        request.method, url, headers=headers, data=payload, allow_redirects=False
-    ) as upstream:
+    try:
+        upstream = await session.request(
+            request.method, url, headers=headers, data=payload, allow_redirects=False
+        )
+    except aiohttp.ClientError as exc:
+        return web.json_response(error_body("engine_unreachable", str(exc)), status=502)
+    async with upstream:
         reply = web.StreamResponse(status=upstream.status, reason=upstream.reason)
         for key, value in upstream.headers.items():
             if key.lower() not in HOP_BY_HOP:

@@ -356,6 +356,32 @@ def test_a_cold_load_longer_than_the_ttl_is_not_reverted(tmp_path: Path) -> None
     assert status["holder_expires_at"] == _expires(clock, 1)
 
 
+def test_a_revert_whose_drain_fails_is_retried_until_the_default_serves(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config = replace(config, policy=replace(config.policy, drain_timeout_s=1))
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        async with running_node(config) as node:
+            _switch(node, SECOND_MODEL)
+            await node.settle()
+            node.begin_request(True)
+            node.release(holder=HOLDER, force=False)
+            await node.settle()
+            stuck = node.status()
+            node.end_request(True)
+            node.ensure_default()
+            await node.settle()
+            return stuck, node.status()
+
+    stuck, status = asyncio.run(scenario())
+
+    assert stuck["state"] == "ready"
+    assert stuck["active_model"] == SECOND_MODEL
+    assert stuck["holder"] is None
+    assert status["active_model"] == DEFAULT_MODEL
+    assert status["state"] == "ready"
+
+
 def test_catalog_change_announces_the_new_revision(tmp_path: Path) -> None:
     changes: list[str] = []
 

@@ -245,6 +245,14 @@ class NodeService:
         if not (self._state == "ready" and self._serving(*self._default_pair())):
             self._schedule_revert()
 
+    def ensure_default(self) -> None:
+        if (
+            self._holder is None
+            and self._state == "ready"
+            and not self._serving(*self._default_pair())
+        ):
+            self._schedule_revert()
+
     # ----- proxy hooks -----------------------------------------------------------------
 
     def begin_request(self, occupies_slot: bool) -> int:
