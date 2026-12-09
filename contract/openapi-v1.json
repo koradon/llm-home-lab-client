@@ -178,6 +178,16 @@
                 }
               }
             }
+          },
+          "400": {
+            "description": "The request body is malformed: not JSON, or it fails the switch request schema.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -216,6 +226,16 @@
           },
           "403": {
             "description": "The bearer token is missing or invalid, or the holder does not match and force is not set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body is malformed: not JSON, or it fails the release request schema.",
             "content": {
               "application/json": {
                 "schema": {
@@ -278,7 +298,7 @@
         ],
         "operationId": "passthroughChatCompletions",
         "summary": "Chat completions (passthrough)",
-        "description": "Forwarded unchanged to the active inference engine. The request and response bodies are not defined by this contract.",
+        "description": "Forwarded unchanged to the active inference engine. A lab chat request may include id_slot, which the node sets to pin the request to a free slot; every other field is forwarded unchanged. The request and response bodies are not defined by this contract. A client-supplied id_slot is removed, and a lab chat forwarded with no free slot is not pinned: it is counted as foreign while it runs. A task first seen on a pinned slot before the lab task is recorded can be counted as lab until that slot's task changes.",
         "requestBody": {
           "required": true,
           "content": {
@@ -302,6 +322,26 @@
           },
           "403": {
             "$ref": "#/components/responses/InvalidBearer"
+          },
+          "502": {
+            "description": "The active engine cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -327,6 +367,26 @@
           },
           "403": {
             "$ref": "#/components/responses/InvalidBearer"
+          },
+          "502": {
+            "description": "The active engine cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -352,6 +412,26 @@
           },
           "403": {
             "$ref": "#/components/responses/InvalidBearer"
+          },
+          "502": {
+            "description": "The active engine cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -377,6 +457,26 @@
           },
           "403": {
             "$ref": "#/components/responses/InvalidBearer"
+          },
+          "502": {
+            "description": "The active engine cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -412,6 +512,26 @@
           },
           "403": {
             "$ref": "#/components/responses/InvalidBearer"
+          },
+          "502": {
+            "description": "The active engine cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -447,6 +567,26 @@
           },
           "403": {
             "$ref": "#/components/responses/InvalidBearer"
+          },
+          "502": {
+            "description": "The active engine cannot be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }

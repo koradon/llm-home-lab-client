@@ -1,10 +1,16 @@
 [project]
 name = "llm-home-lab-client"
 version = "0.1.0"
-description = "Node-side client skeleton for the llm-home-lab OpenAPI v1 contract."
+description = "Node-side client for the llm-home-lab OpenAPI v1 contract: supervisor, proxy and announce."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["jsonschema>=4.23"]
+dependencies = [
+    "aiohttp>=3.10",
+    "jsonschema>=4.23",
+]
+
+[project.scripts]
+llm-home-lab-node = "llm_home_lab_client.__main__:main"
 
 [dependency-groups]
 dev = [

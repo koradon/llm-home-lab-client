@@ -1,0 +1,133 @@
+"""Run the node service: brew update, proxy on 0.0.0.0:8081, boot, announce, watchdog, telemetry.
+
+The proxy starts before the default engine finishes warming, so ``/health`` and
+``/v1/node/status`` answer during a boot. The brew update is bounded; the default engine starts
+only after it finishes, fails, or times out.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import signal
+import sys
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+
+from llm_home_lab_client.announce import announce_with_retry, build_payload
+from llm_home_lab_client.brew import run_brew_update
+from llm_home_lab_client.config import NodeConfig, load_config
+from llm_home_lab_client.contract import load_contract
+from llm_home_lab_client.node import NodeService
+from llm_home_lab_client.process import run_command
+from llm_home_lab_client.proxy import create_app
+from llm_home_lab_client.telemetry import HostTelemetry, read_hardware
+
+LOG = logging.getLogger("llm_home_lab_client")
+TELEMETRY_INTERVAL_S = 5.0
+WATCHDOG_INTERVAL_S = 1.0
+
+
+def read_token(env_name: str) -> str:
+    token = os.environ.get(env_name, "")
+    if not token:
+        raise SystemExit(f"environment variable {env_name} must hold the bearer token")
+    return token
+
+
+async def _every(interval_s: float, step: Callable[[], Awaitable[None]]) -> None:
+    while True:
+        try:
+            await step()
+        except Exception:
+            LOG.exception("periodic step failed; retrying in %ss", interval_s)
+        await asyncio.sleep(interval_s)
+
+
+async def _announce(
+    session: aiohttp.ClientSession,
+    config: NodeConfig,
+    token: str,
+    revision: str,
+    reason: str,
+) -> None:
+    payload = build_payload(config, revision, reason)
+    if not await announce_with_retry(session, config.gateway_url, token, payload):
+        LOG.error("announce %s never reached the gateway", reason)
+
+
+async def _brew_then_boot(node: NodeService, timeout_s: float) -> None:
+    try:
+        LOG.info("brew update: %s", await run_brew_update(timeout_s))
+    except Exception:
+        LOG.exception("brew update failed; booting the default engine anyway")
+    await node.boot()
+
+
+async def run(config: NodeConfig, token: str) -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    async with aiohttp.ClientSession() as session:
+
+        async def announce_change(revision: str) -> None:
+            await _announce(session, config, token, revision, "catalog-change")
+
+        async def expire() -> None:
+            node.expire_holder()
+
+        node = NodeService(
+            config,
+            session=session,
+            telemetry=HostTelemetry(run_command),
+            hardware=await read_hardware(run_command),
+            on_catalog_change=announce_change,
+        )
+        runner = web.AppRunner(create_app(node, load_contract(), token))
+        await runner.setup()
+        background: list[asyncio.Task[None]] = []
+        try:
+            await web.TCPSite(runner, config.listen_host, config.listen_port).start()
+            LOG.info("node proxy listening on %s:%s", config.listen_host, config.listen_port)
+            await node.refresh_catalog(announce_change=False)
+            background.append(asyncio.create_task(_brew_then_boot(node, config.brew_timeout_s)))
+            background.append(
+                asyncio.create_task(
+                    _announce(session, config, token, node.catalog_revision, "startup")
+                )
+            )
+            background.append(asyncio.create_task(_every(WATCHDOG_INTERVAL_S, expire)))
+            background.append(
+                asyncio.create_task(_every(TELEMETRY_INTERVAL_S, node.sample_telemetry))
+            )
+            await stop.wait()
+        finally:
+            for task in background:
+                task.cancel()
+            await asyncio.gather(*background, return_exceptions=True)
+            await node.shutdown()
+            await runner.cleanup()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="llm-home-lab-node", description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("node.toml"))
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    config = load_config(args.config)
+    token = read_token(config.token_env)
+    asyncio.run(run(config, token))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

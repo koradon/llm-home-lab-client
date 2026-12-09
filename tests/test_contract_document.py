@@ -109,8 +109,8 @@ def test_node_operations_are_not_tagged_passthrough(document: dict[str, Any]) ->
 @pytest.mark.parametrize(
     ("method", "path", "statuses"),
     [
-        ("post", "/v1/node/switch", {"202", "200", "404", "409", "412"}),
-        ("post", "/v1/node/release", {"202", "204", "403"}),
+        ("post", "/v1/node/switch", {"202", "200", "400", "404", "409", "412"}),
+        ("post", "/v1/node/release", {"202", "204", "400", "403"}),
     ],
 )
 def test_switch_and_release_declare_their_statuses(
@@ -119,6 +119,16 @@ def test_switch_and_release_declare_their_statuses(
     responses = set(document["paths"][path][method]["responses"])
 
     assert responses >= statuses
+
+
+@pytest.mark.parametrize("path", sorted(PASSTHROUGH_PATHS))
+def test_passthrough_operations_declare_the_engine_failure_statuses(
+    document: dict[str, Any], path: str
+) -> None:
+    item = document["paths"][path]
+    responses = set(next(item[m]["responses"] for m in HTTP_METHODS if m in item))
+
+    assert responses >= {"200", "403", "502", "503"}
 
 
 def test_policy_records_approved_numbers(document: dict[str, Any]) -> None:
