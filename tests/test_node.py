@@ -651,10 +651,17 @@ def test_switch_from_error_during_backoff_cancels_default_restart_and_keeps_hold
             real_activate = node._activate_locked
 
             async def tracked_activate(
-                engine: str, model: Any, warm_s: float, *, revert: object | None = None
+                engine: str,
+                model: Any,
+                warm_s: float,
+                *,
+                revert: object | None = None,
+                crash_recovery: bool = False,
             ) -> None:
                 activated.append(model.id)
-                await real_activate(engine, model, warm_s, revert=revert)
+                await real_activate(
+                    engine, model, warm_s, revert=revert, crash_recovery=crash_recovery
+                )
 
             node._activate_locked = tracked_activate  # type: ignore[method-assign]
 
@@ -1132,3 +1139,92 @@ def test_a_release_during_activation_keeps_node_releasing_and_unarmed_until_reve
     assert final["active_model"] == DEFAULT_MODEL
     assert final["state"] == "ready"
     assert final["holder"] is None
+
+
+def _patch_starts(monkeypatch: pytest.MonkeyPatch, failing: list[str]) -> list[str]:
+    """Record each engine start from now on. A start of a model listed in ``failing`` fails once."""
+    starts: list[str] = []
+    original_start = NodeService._start_locked
+
+    async def recording_start(
+        self: NodeService, engine_name: str, model: Any, warm_s: float
+    ) -> None:
+        starts.append(model.id)
+        if model.id in failing:
+            failing.remove(model.id)
+            raise ProcessError(f"{model.id} failed to start")
+        await original_start(self, engine_name, model, warm_s)
+
+    monkeypatch.setattr(NodeService, "_start_locked", recording_start)
+    return starts
+
+
+def test_a_release_whose_default_fails_to_start_keeps_the_holder_until_its_expiry_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+
+    async def scenario() -> tuple[dict[str, Any], str, list[str], list[str], dict[str, Any]]:
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            starts = _patch_starts(monkeypatch, [DEFAULT_MODEL])
+
+            node.release(holder=HOLDER, force=False)
+            await settle(node)
+            failed = node.status()
+            armed_until = _expires(clock, 180)
+            starts_after_failure = list(starts)
+
+            clock.advance(181)
+            node.status()
+            await settle(node)
+            return failed, armed_until, starts_after_failure, list(starts), node.status()
+
+    failed, armed_until, starts_after_failure, starts_after_expiry, recovered = asyncio.run(
+        scenario()
+    )
+
+    assert failed["state"] == "error"
+    assert failed["holder"] == HOLDER
+    assert failed["holder_expires_at"] == armed_until
+    assert starts_after_failure == [DEFAULT_MODEL]
+    assert starts_after_expiry == [DEFAULT_MODEL, DEFAULT_MODEL]
+    assert recovered["state"] == "ready"
+    assert recovered["active_model"] == DEFAULT_MODEL
+    assert recovered["holder"] is None
+
+
+def test_a_switch_whose_target_and_default_both_fail_keeps_the_holder_until_its_expiry_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+
+    async def scenario() -> tuple[dict[str, Any], str, list[str], list[str], dict[str, Any]]:
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            await settle(node)
+            starts = _patch_starts(monkeypatch, [SECOND_MODEL, DEFAULT_MODEL])
+
+            _switch(node, SECOND_MODEL)
+            await settle(node)
+            failed = node.status()
+            armed_until = _expires(clock, 180)
+            starts_after_failure = list(starts)
+
+            clock.advance(181)
+            node.status()
+            await settle(node)
+            return failed, armed_until, starts_after_failure, list(starts), node.status()
+
+    failed, armed_until, starts_after_failure, starts_after_expiry, recovered = asyncio.run(
+        scenario()
+    )
+
+    assert failed["state"] == "error"
+    assert failed["holder"] == HOLDER
+    assert failed["holder_expires_at"] == armed_until
+    assert starts_after_failure == [SECOND_MODEL, DEFAULT_MODEL]
+    assert starts_after_expiry == [SECOND_MODEL, DEFAULT_MODEL, DEFAULT_MODEL]
+    assert recovered["state"] == "ready"
+    assert recovered["active_model"] == DEFAULT_MODEL
+    assert recovered["holder"] is None

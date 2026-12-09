@@ -570,7 +570,13 @@ class NodeService:
             await asyncio.sleep(POLL_S)
 
     async def _activate_locked(
-        self, engine: str, model: Model, warm_s: float, *, revert: object | None = None
+        self,
+        engine: str,
+        model: Model,
+        warm_s: float,
+        *,
+        revert: object | None = None,
+        crash_recovery: bool = False,
     ) -> None:
         self._state = "switching"
         try:
@@ -585,7 +591,9 @@ class NodeService:
             await self._start_locked(engine, model, warm_s)
         except ProcessError as exc:
             LOG.error("activating %s/%s failed: %s", engine, model.id, exc)
-            await self._recover_locked(str(exc), failed=(engine, model.id))
+            await self._recover_locked(
+                str(exc), failed=(engine, model.id), crash_recovery=crash_recovery
+            )
             return
         self._state = "ready"
 
@@ -638,7 +646,9 @@ class NodeService:
             self._child = child
             raise
 
-    async def _recover_locked(self, reason: str, failed: tuple[str, str]) -> None:
+    async def _recover_locked(
+        self, reason: str, failed: tuple[str, str], *, crash_recovery: bool
+    ) -> None:
         """After a failed activation, stop the engine and try the default model once."""
         try:
             await self._stop_child_locked()
@@ -647,9 +657,12 @@ class NodeService:
             return
         default = self._default_pair()
         model = self._catalog.find(*default)
-        if model is None or failed == default:
+        if model is None:
             self._clear_holder()
             self._state = "error"
+            return
+        if failed == default:
+            self._default_unavailable(crash_recovery)
             return
         try:
             await self._start_locked(
@@ -661,12 +674,19 @@ class NodeService:
             except ProcessError as stop_exc:
                 self._stop_failed(stop_exc)
                 return
-            self._clear_holder()
-            self._state = "error"
             LOG.error("%s; default revert failed: %s", reason, exc)
+            self._default_unavailable(crash_recovery)
             return
         self._clear_holder()
         self._state = "ready"
+
+    def _default_unavailable(self, crash_recovery: bool) -> None:
+        """The default cannot start. Crash recovery drops the holder. Any other failure keeps it,
+        re-arms its TTL, and leaves the node in error, so the expiry retries the default."""
+        if crash_recovery:
+            self._clear_holder()
+        self._state = "error"
+        self._rearm_holder_after_failure()
 
     # ----- internals: crash supervision ------------------------------------------------
 
@@ -706,7 +726,10 @@ class NodeService:
                     self._clear_holder()
             else:
                 await self._activate_locked(
-                    engine, model, float(self._config.policy.cold_warmup_timeout_s)
+                    engine,
+                    model,
+                    float(self._config.policy.cold_warmup_timeout_s),
+                    crash_recovery=True,
                 )
                 if self._serving(engine, model_id):
                     self._clear_holder()
