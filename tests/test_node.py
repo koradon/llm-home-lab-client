@@ -604,8 +604,8 @@ def test_switch_stop_does_not_trigger_watcher_cleanup_group(tmp_path: Path) -> N
 def test_engine_crash_clears_slot_links(tmp_path: Path) -> None:
     config = make_config(tmp_path)
 
-    async def scenario() -> tuple[int, int]:
-        async with running_node(config, backoff=Backoff(base_s=0.1, cap_s=0.1)) as node:
+    async def scenario() -> tuple[int, list[object], int]:
+        async with running_node(config, backoff=Backoff(base_s=0.5, cap_s=0.5)) as node:
             first = await node.link_slot()
             assert first is not None
             child = node._child
@@ -613,12 +613,14 @@ def test_engine_crash_clears_slot_links(tmp_path: Path) -> None:
 
             os.kill(child._proc.pid, signal.SIGKILL)
             await _wait_for(lambda: node.state == "error")
+            links_while_errored: list[object] = list(node._links)
             await _wait_for(lambda: node.state == "ready")
             after = await node.link_slot()
             assert after is not None
-            return first.slot_id, after.slot_id
+            return first.slot_id, links_while_errored, after.slot_id
 
-    first_slot, after_slot = asyncio.run(scenario())
+    first_slot, links_while_errored, after_slot = asyncio.run(scenario())
 
     assert first_slot == 0
+    assert links_while_errored == []
     assert after_slot == 0
