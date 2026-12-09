@@ -11,7 +11,7 @@ import configparser
 import hashlib
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -100,18 +100,34 @@ def _file_size(path: Path) -> int:
         return 0
 
 
+def _checked(check: Callable[[Path], bool], path: Path) -> bool:
+    try:
+        return check(path)
+    except OSError as exc:
+        LOG.error("catalog cannot read %s; treating it as absent: %s", path, exc)
+        return False
+
+
+def _listing(directory: Path, pattern: str) -> list[Path]:
+    try:
+        return list(directory.glob(pattern))
+    except OSError as exc:
+        LOG.error("catalog cannot list %s; treating it as empty: %s", directory, exc)
+        return []
+
+
 def _resolve_weights(model_path: Path, gguf_cache: Path) -> Path | None:
-    if model_path.is_file():
+    if _checked(Path.is_file, model_path):
         return model_path
     cached = gguf_cache / model_path.name
-    if cached.is_file():
+    if _checked(Path.is_file, cached):
         return cached
     return None
 
 
 def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
     """Read ``models.ini`` presets. Each section is one model; ``np`` is its slot count."""
-    if not paths.models_ini.is_file():
+    if not _checked(Path.is_file, paths.models_ini):
         return ()
     parser = configparser.ConfigParser(interpolation=None)
     try:
@@ -157,18 +173,22 @@ def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
 
 def scan_splash(hf_cache: Path, loaded_model: str | None) -> tuple[Model, ...]:
     """List models in the Hugging Face cache (``models--org--name`` directories)."""
-    if not hf_cache.is_dir():
+    if not _checked(Path.is_dir, hf_cache):
         return ()
     models: list[Model] = []
-    for entry in sorted(hf_cache.glob("models--*")):
-        if not entry.is_dir():
+    for entry in sorted(_listing(hf_cache, "models--*")):
+        if not _checked(Path.is_dir, entry):
             continue
         model_id = entry.name.removeprefix("models--").replace("--", "/")
         snapshots = entry / "snapshots"
-        weights = snapshots.is_dir() and any(p.is_file() for p in snapshots.glob("*/*"))
+        weights = _checked(Path.is_dir, snapshots) and any(
+            _checked(Path.is_file, p) for p in _listing(snapshots, "*/*")
+        )
         blobs = entry / "blobs"
         size_bytes = (
-            sum(_file_size(p) for p in blobs.glob("*") if p.is_file()) if blobs.is_dir() else 0
+            sum(_file_size(p) for p in _listing(blobs, "*") if _checked(Path.is_file, p))
+            if _checked(Path.is_dir, blobs)
+            else 0
         )
         models.append(
             Model(

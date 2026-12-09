@@ -1,4 +1,5 @@
 import asyncio
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,7 +23,14 @@ from llm_home_lab_client.catalog import (
 )
 from llm_home_lab_client.config import EngineConfig, load_config
 from llm_home_lab_client.contract import load_contract, validate_request_body
-from tests.support import DEFAULT_MODEL, MISSING_MODEL, SECOND_MODEL, make_config, write_catalog
+from tests.support import (
+    DEFAULT_MODEL,
+    MISSING_MODEL,
+    SECOND_MODEL,
+    make_config,
+    running_node,
+    write_catalog,
+)
 
 REPO_NODE_TOML = Path(__file__).resolve().parents[1] / "node.toml"
 
@@ -257,3 +265,56 @@ def test_splash_is_probed_on_loopback_when_its_listen_names_another_host(tmp_pat
     catalog = asyncio.run(scenario())
 
     assert [(m.id, m.presence) for m in catalog.engines["splash"]] == [("org/small", "hot")]
+
+
+def test_an_unreadable_model_path_counts_as_absent_and_other_models_still_scan(
+    tmp_path: Path,
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("permission bits do not block root")
+    paths = write_catalog(tmp_path)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "blocked.gguf").write_bytes(b"b")
+    locked.chmod(0)
+    try:
+        paths.models_ini.write_text(
+            paths.models_ini.read_text(encoding="utf-8")
+            + f"\n[blocked]\nmodel = {locked / 'blocked.gguf'}\n",
+            encoding="utf-8",
+        )
+        models = scan_llama_cpp(paths, loaded_model=None)
+    finally:
+        locked.chmod(0o755)
+
+    by_id = {m.id: m for m in models}
+    assert DEFAULT_MODEL in by_id
+    assert SECOND_MODEL in by_id
+    assert by_id["blocked"].weights_present is False
+
+
+def test_the_node_starts_when_a_model_path_is_unreadable(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("permission bits do not block root")
+    config = make_config(tmp_path)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "blocked.gguf").write_bytes(b"b")
+    locked.chmod(0)
+    try:
+        config.paths.models_ini.write_text(
+            config.paths.models_ini.read_text(encoding="utf-8")
+            + f"\n[blocked]\nmodel = {locked / 'blocked.gguf'}\n",
+            encoding="utf-8",
+        )
+
+        async def scenario() -> tuple[str, str | None]:
+            async with running_node(config) as node:
+                return node.state, node.status()["active_model"]
+
+        state, active = asyncio.run(scenario())
+    finally:
+        locked.chmod(0o755)
+
+    assert state == "ready"
+    assert active == DEFAULT_MODEL

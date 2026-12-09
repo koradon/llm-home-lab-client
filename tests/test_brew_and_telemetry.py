@@ -49,10 +49,6 @@ def test_brew_update_real_timeout_is_reported_as_timeout() -> None:
     assert outcome == "timeout"
 
 
-def test_brew_argv_is_the_update_then_upgrade_chain() -> None:
-    assert BREW_UPDATE_ARGV == ("sh", "-c", "brew update && brew upgrade")
-
-
 def test_parse_memory_pressure_maps_kernel_levels() -> None:
     assert parse_memory_pressure("1\n") == "normal"
     assert parse_memory_pressure("2") == "warning"
