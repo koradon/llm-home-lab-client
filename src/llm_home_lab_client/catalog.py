@@ -10,6 +10,7 @@ from __future__ import annotations
 import configparser
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ SPLASH_ENGINE = "splash"
 DEFAULT_CONTEXT_WINDOW = 4096
 GIB = 1024**3
 TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -105,7 +107,11 @@ def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
     if not paths.models_ini.is_file():
         return ()
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read(paths.models_ini, encoding="utf-8")
+    try:
+        parser.read(paths.models_ini, encoding="utf-8")
+    except configparser.Error as exc:
+        LOG.error("models.ini is unreadable; no llama.cpp models are offered: %s", exc)
+        return ()
     defaults = dict(parser["*"]) if parser.has_section("*") else {}
 
     models: list[Model] = []
@@ -118,20 +124,23 @@ def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
         model_path = Path(spec["model"]).expanduser()
         weights = _resolve_weights(model_path, paths.gguf_cache)
         size_gb = round(weights.stat().st_size / GIB, 2) if weights is not None else 0.0
-        models.append(
-            Model(
-                id=section,
-                presence="hot" if section == loaded_model else "cold",
-                weights_present=weights is not None,
-                aliases=tuple(a.strip() for a in spec.get("alias", "").split(",") if a.strip()),
-                context_window=int(spec.get("ctx-size", spec.get("c", DEFAULT_CONTEXT_WINDOW))),
-                parallel=int(spec.get("np", spec.get("parallel", "1"))),
-                tool_calling=_flag(spec.get("tool-calling", "false")),
-                estimated_ram_gb=size_gb,
-                ram_measured=False,
-                model_path=str(weights if weights is not None else model_path),
+        try:
+            models.append(
+                Model(
+                    id=section,
+                    presence="hot" if section == loaded_model else "cold",
+                    weights_present=weights is not None,
+                    aliases=tuple(a.strip() for a in spec.get("alias", "").split(",") if a.strip()),
+                    context_window=int(spec.get("ctx-size", spec.get("c", DEFAULT_CONTEXT_WINDOW))),
+                    parallel=int(spec.get("np", spec.get("parallel", "1"))),
+                    tool_calling=_flag(spec.get("tool-calling", "false")),
+                    estimated_ram_gb=size_gb,
+                    ram_measured=False,
+                    model_path=str(weights if weights is not None else model_path),
+                )
             )
-        )
+        except ValueError as exc:
+            LOG.error("models.ini section %s is skipped: %s", section, exc)
     return tuple(models)
 
 

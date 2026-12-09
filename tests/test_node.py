@@ -305,6 +305,7 @@ def test_non_slot_requests_are_not_counted_as_lab_load(tmp_path: Path) -> None:
     [
         ("/no/such/llama-server", "--port", "{port}"),
         ("sh", "-c", "echo {no_such_placeholder}"),
+        ("sh", "-c", "echo {model[x]}"),
     ],
 )
 def test_an_engine_that_cannot_start_ends_in_error_not_switching(
@@ -376,6 +377,16 @@ def test_catalog_change_announces_the_new_revision(tmp_path: Path) -> None:
 
     assert final != initial
     assert changes == [final]
+
+
+def test_switch_is_refused_with_409_until_the_default_has_booted(tmp_path: Path) -> None:
+    async def scenario() -> int:
+        async with running_node(make_config(tmp_path), boot=False) as node:
+            with pytest.raises(NodeError) as raised:
+                _switch(node, SECOND_MODEL)
+            return raised.value.status
+
+    assert asyncio.run(scenario()) == 409
 
 
 def test_passthrough_is_refused_with_503_when_no_engine_serves(tmp_path: Path) -> None:

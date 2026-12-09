@@ -201,7 +201,7 @@ class NodeService:
             raise NodeError(412, "weights_missing", f"weights for {model!r} are not present")
         if self._holder is not None and self._holder != holder:
             raise NodeError(409, "held_by_other", f"node is held by {self._holder!r}")
-        if self._lock.locked():
+        if self._state == "idle" or self._lock.locked():
             raise NodeError(409, "transition_in_progress", "a transition is in progress")
 
         ttl = ttl_s or self._config.policy.default_holder_ttl_s
@@ -433,7 +433,7 @@ class NodeService:
         try:
             argv = build_argv(engine, model)
             port = engine.port
-        except (LookupError, ValueError, AttributeError) as exc:
+        except (LookupError, ValueError, AttributeError, TypeError) as exc:
             raise ProcessError(f"engine {engine_name} has a bad command template: {exc}") from exc
         if not argv:
             raise ProcessError(f"engine {engine_name} has no command configured")
