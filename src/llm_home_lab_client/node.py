@@ -8,7 +8,6 @@ reverts to the default model.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict, dataclass

@@ -40,9 +40,7 @@ def test_a_retry_after_a_port_timeout_waits_for_the_port_before_returning(tmp_pa
 
     async def scenario() -> tuple[bool, bool]:
         await child.start()
-        survivor = subprocess.Popen(
-            [sys.executable, "-c", survivor_code], start_new_session=True
-        )
+        survivor = subprocess.Popen([sys.executable, "-c", survivor_code], start_new_session=True)
         try:
             deadline = time.monotonic() + 10
             while True:

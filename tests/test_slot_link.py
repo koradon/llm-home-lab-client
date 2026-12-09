@@ -239,7 +239,9 @@ def test_link_created_while_a_sample_is_fetching_survives_that_sample(tmp_path: 
     assert status["external_load"] is False
 
 
-def test_link_created_during_a_fetch_that_shows_its_slot_busy_is_not_foreign(tmp_path: Path) -> None:
+def test_link_created_during_a_fetch_that_shows_its_slot_busy_is_not_foreign(
+    tmp_path: Path,
+) -> None:
     config = make_config(tmp_path)
 
     async def scenario() -> tuple[SlotLink | None, dict[str, Any]]:
