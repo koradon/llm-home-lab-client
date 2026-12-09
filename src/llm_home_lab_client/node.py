@@ -309,6 +309,7 @@ class NodeService:
             self._foreign_in_flight = 0
             return
         port = self._config.managed_engine(self._engine).port
+        sampled = list(self._links)
         slots = await fetch_json(self._session, f"{LOCAL_BASE.format(port=port)}/slots")
         if not isinstance(slots, list):
             self._engine_slots = None
@@ -321,28 +322,33 @@ class NodeService:
             if isinstance(slot, dict) and isinstance(slot.get("id"), int)
         }
         processing = {slot_id for slot_id, slot in slots_by_id.items() if slot.get("is_processing")}
-        self._update_links(slots_by_id)
+        self._update_links(sampled, slots_by_id)
         linked = {link.slot_id for link in self._links if link.task_id is not None}
         self._foreign_in_flight = len(processing - linked)
 
-    def _update_links(self, slots_by_id: dict[int, dict[str, Any]]) -> None:
-        """Adopt the first task a linked slot reports while processing; drop the link on any change.
+    def _update_links(
+        self, sampled: list[SlotLink], slots_by_id: dict[int, dict[str, Any]]
+    ) -> None:
+        """Judge only the links that existed when the sample's fetch started.
 
-        A link whose slot is seen idle before any task was adopted is dropped, so a task that
-        appears on that slot later is counted as foreign. An adopted link is dropped as soon as its
-        slot reports a different ``id_task`` or none at all, even while the slot stays busy and even
-        while the lab relay is still open.
+        Adopt the first task a linked slot reports while processing. A link whose slot is seen idle
+        before any task was adopted is dropped, so a task that appears on that slot later is counted
+        as foreign. An adopted link is dropped as soon as its slot reports a different ``id_task`` or
+        none at all, even while the slot stays busy and even while the lab relay is still open. Links
+        created while the fetch was in flight are left for the next sample.
         """
-        for link in list(self._links):
+        dropped: list[SlotLink] = []
+        for link in sampled:
             slot = slots_by_id.get(link.slot_id, {})
             task = slot.get("id_task")
             if link.task_id is None:
                 if not slot.get("is_processing"):
-                    self._links.remove(link)
+                    dropped.append(link)
                 elif isinstance(task, int):
                     link.task_id = task
             elif task != link.task_id:
-                self._links.remove(link)
+                dropped.append(link)
+        self._links = [link for link in self._links if link not in dropped]
 
     # ----- lifecycle -------------------------------------------------------------------
 

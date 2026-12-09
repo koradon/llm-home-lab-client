@@ -4,13 +4,15 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from llm_home_lab_client import node as node_module
 from llm_home_lab_client.contract import load_contract
-from llm_home_lab_client.node import NodeService
+from llm_home_lab_client.node import NodeService, SlotLink
 from llm_home_lab_client.proxy import create_app
 from tests.support import make_config, running_node
 
@@ -201,6 +203,39 @@ def test_task_appearing_after_an_idle_sample_is_counted_while_the_relay_is_open(
     assert status["lab_in_flight"] == 1
     assert status["foreign_in_flight"] == 1
     assert status["external_load"] is True
+
+
+def test_link_created_while_a_sample_is_fetching_survives_that_sample(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> tuple[SlotLink | None, dict[str, Any]]:
+        async with running_node(config) as node:
+            real_fetch = node_module.fetch_json
+            pending = [True]
+            linked: list[SlotLink | None] = []
+
+            async def fetch_and_link(session: aiohttp.ClientSession, url: str) -> Any:
+                result = await real_fetch(session, url)
+                if pending:
+                    pending.clear()
+                    linked.append(await node.link_slot())
+                return result
+
+            with patch.object(node_module, "fetch_json", fetch_and_link):
+                await node.sample_telemetry()
+
+            await _set_foreign(_engine_port(node), [0])
+            await node.sample_telemetry()
+            status = node.status()
+            await _set_foreign(_engine_port(node), [])
+        return linked[0], status
+
+    link, status = asyncio.run(scenario())
+
+    assert link is not None
+    assert link.slot_id == 0
+    assert status["foreign_in_flight"] == 0
+    assert status["external_load"] is False
 
 
 def test_client_supplied_id_slot_is_dropped_when_no_slot_is_free(tmp_path: Path) -> None:
