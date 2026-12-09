@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from llm_home_lab_client.catalog import Model
 from llm_home_lab_client.contract import load_contract, validate_response_body
 from llm_home_lab_client.node import NodeError, NodeService
 from llm_home_lab_client.process import Backoff, ManagedProcess, ProcessError
@@ -901,31 +902,191 @@ def test_a_failed_stop_keeps_the_holder_in_error_and_a_later_release_still_rever
     assert recovered["holder"] is None
 
 
+def _try_switch(node: NodeService, model: str, *, holder: str) -> tuple[int, str | None]:
+    try:
+        status, _ = _switch(node, model, holder=holder)
+    except NodeError as exc:
+        return exc.status, exc.code
+    return status, None
+
+
 def test_a_newer_switch_is_refused_while_a_revert_is_pending_and_no_holder_is_lost(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = make_config(tmp_path)
     config = replace(config, policy=replace(config.policy, drain_timeout_s=1))
 
-    async def scenario() -> tuple[int, dict[str, Any], dict[str, Any]]:
+    async def scenario() -> tuple[
+        dict[str, Any] | None,
+        tuple[int, str | None] | None,
+        tuple[int, str | None] | None,
+        dict[str, Any],
+    ]:
+        after_timeout: dict[str, Any] | None = None
+        newcomer_refused: tuple[int, str | None] | None = None
+        holder_refused: tuple[int, str | None] | None = None
         async with running_node(config, clock=FakeClock()) as node:
+            original_refresh = node.refresh_catalog
+
+            async def observe_after_timeout(*, announce_change: bool) -> None:
+                nonlocal after_timeout, newcomer_refused, holder_refused
+                if after_timeout is None:
+                    after_timeout = node.status()
+                    newcomer_refused = _try_switch(node, SECOND_MODEL, holder="newcomer")
+                    holder_refused = _try_switch(node, SECOND_MODEL, holder=HOLDER)
+                await original_refresh(announce_change=announce_change)
+
             node.begin_request(True)
             _switch(node, SECOND_MODEL, holder=HOLDER)
-            await asyncio.sleep(0.2)
+            await _wait_for(lambda: node.state == "draining")
+            monkeypatch.setattr(node, "refresh_catalog", observe_after_timeout)
             node.release(holder=HOLDER, force=False)
-            during = node.status()
-            with pytest.raises(NodeError) as refused:
-                _switch(node, SECOND_MODEL, holder="newcomer")
-            code = refused.value.status
-            await asyncio.sleep(1.5)
+            await _wait_for(lambda: after_timeout is not None)
             node.end_request(True)
             await settle(node)
-            return code, during, node.status()
+            return after_timeout, newcomer_refused, holder_refused, node.status()
 
-    code, during, final = asyncio.run(scenario())
+    after_timeout, newcomer_refused, holder_refused, final = asyncio.run(scenario())
 
-    assert during["holder"] == HOLDER
-    assert code == 409
+    assert after_timeout is not None
+    assert after_timeout["holder"] == HOLDER
+    assert after_timeout["state"] == "releasing"
+    assert newcomer_refused is not None
+    assert newcomer_refused[0] == 409
+    assert holder_refused == (409, "transition_in_progress")
+    assert final["active_model"] == DEFAULT_MODEL
+    assert final["state"] == "ready"
+    assert final["holder"] is None
+
+
+def test_switch_is_refused_while_a_revert_is_pending_even_after_a_failed_stop_enters_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_stop = ManagedProcess.stop
+
+    async def scenario() -> tuple[
+        dict[str, Any] | None, tuple[int, str | None] | None, dict[str, Any]
+    ]:
+        failed_once = False
+        observed: dict[str, Any] | None = None
+        refused: tuple[int, str | None] | None = None
+        async with running_node(make_config(tmp_path), clock=FakeClock()) as node:
+            original_refresh = node.refresh_catalog
+
+            async def stop_that_releases_and_fails_once(self: ManagedProcess) -> None:
+                nonlocal failed_once
+                if not failed_once:
+                    failed_once = True
+                    node.release(holder=HOLDER, force=False)
+                    raise ProcessError("process group survived SIGKILL")
+                await original_stop(self)
+
+            async def observe_before_revert(*, announce_change: bool) -> None:
+                nonlocal observed, refused
+                if failed_once and observed is None:
+                    observed = node.status()
+                    refused = _try_switch(node, SECOND_MODEL, holder=HOLDER)
+                await original_refresh(announce_change=announce_change)
+
+            monkeypatch.setattr(ManagedProcess, "stop", stop_that_releases_and_fails_once)
+            monkeypatch.setattr(node, "refresh_catalog", observe_before_revert)
+
+            _switch(node, SECOND_MODEL, holder=HOLDER)
+            await settle(node)
+            return observed, refused, node.status()
+
+    observed, refused, final = asyncio.run(scenario())
+
+    assert observed is not None
+    assert observed["state"] == "error"
+    assert observed["holder"] == HOLDER
+    assert refused == (409, "transition_in_progress")
+    assert final["active_model"] == DEFAULT_MODEL
+    assert final["state"] == "ready"
+    assert final["holder"] is None
+
+
+def test_a_release_during_a_draining_switch_never_starts_the_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_start = NodeService._start_locked
+    started: list[str] = []
+
+    async def recording_start(
+        self: NodeService, engine_name: str, model: Model, warm_s: float
+    ) -> None:
+        started.append(model.id)
+        await original_start(self, engine_name, model, warm_s)
+
+    async def scenario() -> dict[str, Any]:
+        async with running_node(make_config(tmp_path), clock=FakeClock()) as node:
+            monkeypatch.setattr(NodeService, "_start_locked", recording_start)
+            node.begin_request(True)
+
+            _switch(node, SECOND_MODEL, holder=HOLDER, drain_timeout_s=5)
+            await _wait_for(lambda: node.state == "draining")
+            node.release(holder=HOLDER, force=False)
+            node.end_request(True)
+            await settle(node)
+            return node.status()
+
+    final = asyncio.run(scenario())
+
+    assert started == []
+    assert final["active_model"] == DEFAULT_MODEL
+    assert final["state"] == "ready"
+    assert final["holder"] is None
+
+
+def test_a_release_during_activation_keeps_node_releasing_and_unarmed_until_revert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_start = NodeService._start_locked
+
+    async def scenario() -> tuple[dict[str, Any] | None, int | None, dict[str, Any]]:
+        released = False
+        observed: dict[str, Any] | None = None
+        begin_status: int | None = None
+        async with running_node(make_config(tmp_path), clock=FakeClock()) as node:
+            original_refresh = node.refresh_catalog
+
+            async def release_during_start(
+                self: NodeService, engine_name: str, model: Model, warm_s: float
+            ) -> None:
+                nonlocal released
+                await original_start(self, engine_name, model, warm_s)
+                if model.id == SECOND_MODEL and not released:
+                    released = True
+                    self.release(holder=HOLDER, force=False)
+
+            async def observe_after_activate(*, announce_change: bool) -> None:
+                nonlocal observed, begin_status
+                if released and observed is None:
+                    observed = node.status()
+                    try:
+                        node.begin_request(True)
+                    except NodeError as exc:
+                        begin_status = exc.status
+                    else:
+                        begin_status = 200
+                        node.end_request(True)
+                await original_refresh(announce_change=announce_change)
+
+            monkeypatch.setattr(NodeService, "_start_locked", release_during_start)
+            monkeypatch.setattr(node, "refresh_catalog", observe_after_activate)
+
+            _switch(node, SECOND_MODEL, holder=HOLDER)
+            await settle(node)
+            return observed, begin_status, node.status()
+
+    observed, begin_status, final = asyncio.run(scenario())
+
+    assert observed is not None
+    assert observed["state"] == "releasing"
+    assert observed["ready"] is False
+    assert observed["holder"] == HOLDER
+    assert observed["holder_expires_at"] is None
+    assert begin_status == 503
     assert final["active_model"] == DEFAULT_MODEL
     assert final["state"] == "ready"
     assert final["holder"] is None

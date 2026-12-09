@@ -440,6 +440,9 @@ class NodeService:
         if not task.cancelled() and task.exception() is not None:
             LOG.error("node task failed", exc_info=task.exception())
 
+    def _other_revert_pending(self, revert: object | None) -> bool:
+        return self._revert_token is not None and self._revert_token is not revert
+
     def _schedule_revert(self) -> None:
         """Start one revert to the default. The holder stays set until the default is serving.
 
@@ -483,10 +486,14 @@ class NodeService:
     ) -> None:
         async with self._lock:
             try:
-                if self._serving(engine, model.id):
+                if self._other_revert_pending(revert):
+                    self._state = "releasing"
+                elif self._serving(engine, model.id):
                     self._state = "ready"
                 else:
                     await self._switch_locked(engine, model, drain_s, warm_s, revert)
+                if self._state == "ready" and self._other_revert_pending(revert):
+                    self._state = "releasing"
                 if holder is not None and self._holder == holder and self._state == "ready":
                     self._holder_expires = self._now() + timedelta(seconds=ttl_s)
                 if (
@@ -532,8 +539,7 @@ class NodeService:
             await self._drain_locked(drain_s)
         except ProcessError as exc:
             LOG.warning("switch to %s/%s abandoned: %s", engine, model.id, exc)
-            if self._revert_token is not None and self._revert_token is not revert:
-                # Another revert owns the holder and will finish it; leave the holder alone.
+            if self._other_revert_pending(revert):
                 self._state = "releasing"
                 return
             if self._serving(*self._default_pair()):
@@ -543,6 +549,9 @@ class NodeService:
                 self._state = "error"
                 if self._revert_token is None or self._revert_token is revert:
                     self._schedule_revert()
+            return
+        if self._other_revert_pending(revert):
+            self._state = "releasing"
             return
         await self._activate_locked(engine, model, warm_s)
 
@@ -696,5 +705,7 @@ class NodeService:
                 )
                 if self._serving(engine, model_id):
                     self._clear_holder()
+                if self._state == "ready" and self._other_revert_pending(None):
+                    self._state = "releasing"
                 self._clear_stage()
         await self.refresh_catalog(announce_change=True)

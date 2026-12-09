@@ -24,7 +24,9 @@ def _fake(port: int, *extra: str) -> list[str]:
     return [sys.executable, str(FAKE_ENGINE), "--port", str(port), *extra]
 
 
-def test_a_retry_after_a_port_timeout_waits_for_the_port_before_returning(tmp_path: Path) -> None:
+def test_a_retry_after_a_port_timeout_waits_for_the_port_before_returning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     port = free_port()
     child = ManagedProcess(
         [sys.executable, "-c", "import time; time.sleep(60)"], port=port, port_wait_s=1.5
@@ -37,6 +39,12 @@ def test_a_retry_after_a_port_timeout_waits_for_the_port_before_returning(tmp_pa
         "s.listen()\n"
         "time.sleep(60)\n"
     )
+    original_killpg = os.killpg
+    retry_signals: list[tuple[int, int]] = []
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        retry_signals.append((pgid, sig))
+        original_killpg(pgid, sig)
 
     async def scenario() -> tuple[bool, bool]:
         await child.start()
@@ -53,6 +61,7 @@ def test_a_retry_after_a_port_timeout_waits_for_the_port_before_returning(tmp_pa
                     await asyncio.sleep(0.05)
             with pytest.raises(ProcessError):
                 await child.stop()
+            monkeypatch.setattr(os, "killpg", recording_killpg)
             retry = asyncio.ensure_future(child.stop())
             await asyncio.sleep(0.3)
             waited = not retry.done()
@@ -69,6 +78,91 @@ def test_a_retry_after_a_port_timeout_waits_for_the_port_before_returning(tmp_pa
 
     assert waited is True
     assert returned is True
+    assert retry_signals == []
+
+
+def test_a_retry_after_the_group_is_gone_sends_no_signal_to_its_reaped_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_killpg = os.killpg
+    calls: list[tuple[int, int]] = []
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        calls.append((pgid, sig))
+        original_killpg(pgid, sig)
+
+    async def scenario() -> None:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        await kill_group(proc, 1.0)
+        monkeypatch.setattr(os, "killpg", recording_killpg)
+
+        await kill_group(proc, 1.0)
+
+    asyncio.run(scenario())
+
+    assert [sig for _, sig in calls if sig != 0] == []
+
+
+def test_cleanup_group_port_timeout_retry_waits_for_port_without_signaling_reaped_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = free_port()
+    child = ManagedProcess([sys.executable, "-c", "pass"], port=port, port_wait_s=0.3)
+    survivor_code = (
+        "import socket, time\n"
+        "s = socket.socket()\n"
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        f"s.bind(('127.0.0.1', {port}))\n"
+        "s.listen()\n"
+        "time.sleep(60)\n"
+    )
+    original_killpg = os.killpg
+    retry_signals: list[tuple[int, int]] = []
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        retry_signals.append((pgid, sig))
+        original_killpg(pgid, sig)
+
+    async def scenario() -> bool:
+        await child.start()
+        await child.wait_exit()
+        survivor = subprocess.Popen([sys.executable, "-c", survivor_code], start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise
+                    await asyncio.sleep(0.05)
+            with pytest.raises(ProcessError):
+                await child.cleanup_group()
+            monkeypatch.setattr(os, "killpg", recording_killpg)
+
+            retry = asyncio.ensure_future(child.stop())
+            await asyncio.sleep(0.15)
+            waited = not retry.done()
+            survivor.kill()
+            survivor.wait()
+            await retry
+            return waited
+        finally:
+            if survivor.poll() is None:
+                survivor.kill()
+                survivor.wait()
+
+    waited = asyncio.run(scenario())
+
+    assert waited is True
+    assert retry_signals == []
 
 
 def test_stop_kills_a_grandchild_and_frees_the_port(tmp_path: Path) -> None:

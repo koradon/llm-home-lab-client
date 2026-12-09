@@ -66,20 +66,27 @@ async def kill_group(proc: asyncio.subprocess.Process, grace_s: float) -> None:
     The child must have been started with ``start_new_session=True`` so its pid is its pgid.
     """
     pgid = proc.pid
-    _signal_group(pgid, signal.SIGTERM)
+    if proc.returncode is None or _group_alive(pgid):
+        _signal_group(pgid, signal.SIGTERM)
+    else:
+        return
     try:
-        try:
-            await asyncio.wait_for(proc.wait(), grace_s)
-        except TimeoutError:
-            _signal_group(pgid, signal.SIGKILL)
-            await proc.wait()
+        if proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), grace_s)
+            except TimeoutError:
+                if _group_alive(pgid):
+                    _signal_group(pgid, signal.SIGKILL)
+                await proc.wait()
         if await _wait_group_gone(pgid, grace_s):
             return
-        _signal_group(pgid, signal.SIGKILL)
+        if _group_alive(pgid):
+            _signal_group(pgid, signal.SIGKILL)
         if not await _wait_group_gone(pgid, grace_s):
             raise ProcessError(f"process group {pgid} survived SIGKILL")
     except asyncio.CancelledError:
-        _signal_group(pgid, signal.SIGKILL)
+        if _group_alive(pgid):
+            _signal_group(pgid, signal.SIGKILL)
         raise
 
 
@@ -162,13 +169,14 @@ class ManagedProcess:
         self._stop_grace_s = stop_grace_s
         self._port_wait_s = port_wait_s
         self._proc: asyncio.subprocess.Process | None = None
+        self._port_dirty = False
         self._exit: asyncio.Task[int] | None = None
 
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
     async def start(self) -> None:
-        if self._proc is not None:
+        if self._proc is not None or self._port_dirty:
             raise ProcessError("process already started")
         await wait_port_free(self._port, 0.0)
         try:
@@ -177,6 +185,7 @@ class ManagedProcess:
             )
         except OSError as exc:
             raise ProcessError(f"cannot start {self._argv[0]}: {exc}") from exc
+        self._port_dirty = True
         self._exit = asyncio.create_task(self._proc.wait())
 
     async def wait_exit(self) -> int:
@@ -188,12 +197,15 @@ class ManagedProcess:
     async def cleanup_group(self) -> None:
         """After the leader exited on its own, kill members it left in the group, free the port."""
         proc = self._proc
-        if proc is None:
-            return
-        _signal_group(proc.pid, signal.SIGKILL)
-        if not await _wait_group_gone(proc.pid, self._stop_grace_s):
-            raise ProcessError(f"process group {proc.pid} survived SIGKILL")
-        await wait_port_free(self._port, self._port_wait_s)
+        if proc is not None:
+            if _group_alive(proc.pid):
+                _signal_group(proc.pid, signal.SIGKILL)
+            if not await _wait_group_gone(proc.pid, self._stop_grace_s):
+                raise ProcessError(f"process group {proc.pid} survived SIGKILL")
+            self._proc = None
+        if self._port_dirty:
+            await wait_port_free(self._port, self._port_wait_s)
+            self._port_dirty = False
 
     async def wait_ready(self, url: str, timeout_s: float) -> None:
         """Poll ``url`` until it answers 200; fail if the process exits or time runs out."""
@@ -212,11 +224,12 @@ class ManagedProcess:
     async def stop(self) -> None:
         """Kill the process group, reap the leader, then wait until the port is free."""
         proc = self._proc
-        if proc is None:
-            return
-        await kill_group(proc, self._stop_grace_s)
-        await wait_port_free(self._port, self._port_wait_s)
-        self._proc = None
+        if proc is not None:
+            await kill_group(proc, self._stop_grace_s)
+            self._proc = None
+        if self._port_dirty:
+            await wait_port_free(self._port, self._port_wait_s)
+            self._port_dirty = False
 
 
 @dataclass
