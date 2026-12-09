@@ -553,7 +553,7 @@ class NodeService:
         if self._other_revert_pending(revert):
             self._state = "releasing"
             return
-        await self._activate_locked(engine, model, warm_s)
+        await self._activate_locked(engine, model, warm_s, revert=revert)
 
     async def _drain_locked(self, timeout_s: float) -> None:
         """Wait for slot-occupying requests to finish. New ones are refused while draining."""
@@ -569,12 +569,17 @@ class NodeService:
                 )
             await asyncio.sleep(POLL_S)
 
-    async def _activate_locked(self, engine: str, model: Model, warm_s: float) -> None:
+    async def _activate_locked(
+        self, engine: str, model: Model, warm_s: float, *, revert: object | None = None
+    ) -> None:
         self._state = "switching"
         try:
             await self._stop_child_locked()
         except ProcessError as exc:
             self._stop_failed(exc)
+            return
+        if self._other_revert_pending(revert):
+            self._state = "releasing"
             return
         try:
             await self._start_locked(engine, model, warm_s)

@@ -650,9 +650,11 @@ def test_switch_from_error_during_backoff_cancels_default_restart_and_keeps_hold
             watchers = list(node._watchers)
             real_activate = node._activate_locked
 
-            async def tracked_activate(engine: str, model: Any, warm_s: float) -> None:
+            async def tracked_activate(
+                engine: str, model: Any, warm_s: float, *, revert: object | None = None
+            ) -> None:
                 activated.append(model.id)
-                await real_activate(engine, model, warm_s)
+                await real_activate(engine, model, warm_s, revert=revert)
 
             node._activate_locked = tracked_activate  # type: ignore[method-assign]
 
@@ -1033,6 +1035,46 @@ def test_a_release_during_a_draining_switch_never_starts_the_target(
     final = asyncio.run(scenario())
 
     assert started == []
+    assert final["active_model"] == DEFAULT_MODEL
+    assert final["state"] == "ready"
+    assert final["holder"] is None
+
+
+def test_a_release_during_unload_never_starts_the_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_start = NodeService._start_locked
+    original_stop = NodeService._stop_child_locked
+    started: list[str] = []
+
+    async def recording_start(
+        self: NodeService, engine_name: str, model: Model, warm_s: float
+    ) -> None:
+        started.append(model.id)
+        await original_start(self, engine_name, model, warm_s)
+
+    async def scenario() -> dict[str, Any]:
+        released = False
+        async with running_node(make_config(tmp_path), clock=FakeClock()) as node:
+
+            async def stop_then_release(self: NodeService) -> None:
+                nonlocal released
+                await original_stop(self)
+                if not released:
+                    released = True
+                    self.release(holder=HOLDER, force=False)
+
+            monkeypatch.setattr(NodeService, "_start_locked", recording_start)
+            monkeypatch.setattr(NodeService, "_stop_child_locked", stop_then_release)
+
+            _switch(node, SECOND_MODEL, holder=HOLDER)
+            await settle(node)
+            return node.status()
+
+    final = asyncio.run(scenario())
+
+    assert SECOND_MODEL not in started
+    assert started == [DEFAULT_MODEL]
     assert final["active_model"] == DEFAULT_MODEL
     assert final["state"] == "ready"
     assert final["holder"] is None
