@@ -61,7 +61,10 @@ async def _announce(
 
 
 async def _brew_then_boot(node: NodeService, timeout_s: float) -> None:
-    LOG.info("brew update: %s", await run_brew_update(timeout_s))
+    try:
+        LOG.info("brew update: %s", await run_brew_update(timeout_s))
+    except Exception:
+        LOG.exception("brew update failed; booting the default engine anyway")
     await node.boot()
 
 
@@ -92,8 +95,8 @@ async def run(config: NodeConfig, token: str) -> None:
         try:
             await web.TCPSite(runner, config.listen_host, config.listen_port).start()
             LOG.info("node proxy listening on %s:%s", config.listen_host, config.listen_port)
-            background.append(asyncio.create_task(_brew_then_boot(node, config.brew_timeout_s)))
             await node.refresh_catalog(announce_change=False)
+            background.append(asyncio.create_task(_brew_then_boot(node, config.brew_timeout_s)))
             background.append(
                 asyncio.create_task(
                     _announce(session, config, token, node.catalog_revision, "startup")

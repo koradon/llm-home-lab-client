@@ -93,6 +93,13 @@ def _flag(value: str) -> bool:
     return value.strip().lower() in TRUE_WORDS
 
 
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 def _resolve_weights(model_path: Path, gguf_cache: Path) -> Path | None:
     if model_path.is_file():
         return model_path
@@ -109,7 +116,7 @@ def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
     parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(paths.models_ini, encoding="utf-8")
-    except configparser.Error as exc:
+    except (configparser.Error, OSError, ValueError) as exc:
         LOG.error("models.ini is unreadable; no llama.cpp models are offered: %s", exc)
         return ()
     defaults = dict(parser["*"]) if parser.has_section("*") else {}
@@ -123,7 +130,7 @@ def scan_llama_cpp(paths: Paths, loaded_model: str | None) -> tuple[Model, ...]:
             continue
         model_path = Path(spec["model"]).expanduser()
         weights = _resolve_weights(model_path, paths.gguf_cache)
-        size_gb = round(weights.stat().st_size / GIB, 2) if weights is not None else 0.0
+        size_gb = round(_file_size(weights) / GIB, 2) if weights is not None else 0.0
         try:
             models.append(
                 Model(
@@ -157,7 +164,7 @@ def scan_splash(hf_cache: Path, loaded_model: str | None) -> tuple[Model, ...]:
         weights = snapshots.is_dir() and any(p.is_file() for p in snapshots.glob("*/*"))
         blobs = entry / "blobs"
         size_bytes = (
-            sum(p.stat().st_size for p in blobs.glob("*") if p.is_file()) if blobs.is_dir() else 0
+            sum(_file_size(p) for p in blobs.glob("*") if p.is_file()) if blobs.is_dir() else 0
         )
         models.append(
             Model(

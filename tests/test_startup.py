@@ -147,6 +147,72 @@ def test_the_default_engine_boots_whatever_the_brew_outcome(
     assert status["active_model"] == DEFAULT_MODEL
 
 
+def test_the_default_engine_boots_even_when_the_brew_command_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+
+    async def scenario() -> dict[str, Any]:
+        async def broken_brew(timeout_s: float) -> str:
+            raise OSError("sh: no such file")
+
+        monkeypatch.setattr(supervisor, "run_brew_update", broken_brew)
+
+        async with _supervisor(config) as base:
+            return await _node_status_until(base, "ready")
+
+    status = asyncio.run(scenario())
+
+    assert status["active_model"] == DEFAULT_MODEL
+
+
+def test_an_unreadable_models_ini_keeps_the_supervisor_up_without_an_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    latin_section = "\n[latin]\nalias = ł\n".encode("cp1250")
+    config.paths.models_ini.write_bytes(config.paths.models_ini.read_bytes() + latin_section)
+
+    async def scenario() -> tuple[dict[str, Any], int]:
+        async def instant_brew(timeout_s: float) -> str:
+            return "ok"
+
+        monkeypatch.setattr(supervisor, "run_brew_update", instant_brew)
+
+        async with _supervisor(config) as base:
+            status = await _node_status_until(base, "error")
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{base}/health") as resp:
+                    return status, resp.status
+
+    status, health = asyncio.run(scenario())
+
+    assert health == 200
+    assert status["active_engine"] is None
+
+
+def test_a_malformed_default_section_leaves_the_node_in_error_without_an_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    text = config.paths.models_ini.read_text(encoding="utf-8")
+    config.paths.models_ini.write_text(text.replace("np = 8", "np = four"), encoding="utf-8")
+
+    async def scenario() -> dict[str, Any]:
+        async def instant_brew(timeout_s: float) -> str:
+            return "ok"
+
+        monkeypatch.setattr(supervisor, "run_brew_update", instant_brew)
+
+        async with _supervisor(config) as base:
+            return await _node_status_until(base, "error")
+
+    status = asyncio.run(scenario())
+
+    assert status["active_engine"] is None
+    assert status["active_model"] is None
+
+
 def test_a_malformed_models_ini_does_not_stop_the_supervisor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
