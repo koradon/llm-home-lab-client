@@ -346,14 +346,14 @@ class NodeService:
             if isinstance(slot, dict) and isinstance(slot.get("id"), int)
         }
         processing = {slot_id for slot_id, slot in slots_by_id.items() if slot.get("is_processing")}
-        self._update_links(sampled, slots_by_id)
-        linked = {link.slot_id for link in self._links if link.task_id is not None}
+        judged = self._update_links(sampled, slots_by_id)
+        linked = {link.slot_id for link in judged if link.task_id is not None}
         created_during_fetch = {link.slot_id for link in self._links if link not in sampled}
         self._foreign_in_flight = len(processing - linked - created_during_fetch)
 
     def _update_links(
         self, sampled: list[SlotLink], slots_by_id: dict[int, dict[str, Any]]
-    ) -> None:
+    ) -> list[SlotLink]:
         """Judge only the links that existed when the sample's fetch started.
 
         Adopt the first task a linked slot reports while processing. A link whose slot is seen
@@ -374,6 +374,7 @@ class NodeService:
             elif task != link.task_id:
                 dropped.append(link)
         self._links = [link for link in self._links if link not in dropped]
+        return [link for link in sampled if link not in dropped]
 
     # ----- lifecycle -------------------------------------------------------------------
 
