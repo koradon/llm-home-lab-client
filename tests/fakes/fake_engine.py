@@ -134,6 +134,7 @@ def _make_handler(
                 "host": self.headers.get("Host"),
                 "path": self.path,
                 "authorization": self.headers.get("Authorization"),
+                "content_encoding": self.headers.get("Content-Encoding"),
             }
 
         def do_GET(self) -> None:

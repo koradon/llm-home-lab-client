@@ -7,7 +7,6 @@
 contract_version = "1"
 node_id = "node-a"
 base_url = "http://node-a.example:8081"
-launchd_label = "com.example.llm-home-lab-client"
 token_env = "LLM_HOME_LAB_TOKEN"
 brew_timeout_s = 900
 

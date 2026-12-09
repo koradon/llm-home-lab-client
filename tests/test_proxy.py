@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 from pathlib import Path
 from typing import Any
@@ -93,6 +94,24 @@ def test_chat_completions_are_forwarded_unchanged(tmp_path: Path) -> None:
 
     assert status == 200
     assert json.loads(body["body"]) == {**payload, "id_slot": 0}
+
+
+def test_forwarded_request_drops_the_client_content_encoding_after_decoding(tmp_path: Path) -> None:
+    payload = {"content": "hi"}
+    compressed = gzip.compress(json.dumps(payload).encode())
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post(
+            "/tokenize",
+            data=compressed,
+            headers={**AUTH, "Content-Encoding": "gzip", "Content-Type": "application/json"},
+        )
+        return await resp.json()
+
+    body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert body["content_encoding"] is None
+    assert json.loads(body["body"]) == payload
 
 
 def test_switch_with_an_invalid_body_is_refused_with_400(tmp_path: Path) -> None:

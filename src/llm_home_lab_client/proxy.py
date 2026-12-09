@@ -204,7 +204,11 @@ async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, S
 
 async def _forward(request: web.Request, port: int, payload: bytes) -> web.StreamResponse:
     session: aiohttp.ClientSession = request.app[UPSTREAM_KEY]
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
+    headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() not in HOP_BY_HOP and k.lower() != "content-encoding"
+    }
     headers["Host"] = UPSTREAM_HOST
     url = f"http://{UPSTREAM_HOST}:{port}{request.raw_path}"
     try:
