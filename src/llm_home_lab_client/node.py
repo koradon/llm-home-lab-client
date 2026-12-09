@@ -123,17 +123,12 @@ class NodeService:
         self._engine_slots: int | None = None
         self._memory_pressure = "normal"
         self._swap_used_mb = 0
-        self._last_error: str | None = None
 
     # ----- read-only views -------------------------------------------------------------
 
     @property
     def state(self) -> str:
         return self._state
-
-    @property
-    def last_error(self) -> str | None:
-        return self._last_error
 
     @property
     def catalog_revision(self) -> str:
@@ -196,8 +191,7 @@ class NodeService:
             model = self._catalog.find(engine, model_id)
             if model is None:
                 self._state = "error"
-                self._last_error = f"default model {model_id} is not in the catalog"
-                LOG.error(self._last_error)
+                LOG.error("default model %s is not in the catalog", model_id)
             else:
                 await self._activate_locked(
                     engine, model, self._config.policy.cold_warmup_timeout_s
@@ -457,8 +451,7 @@ class NodeService:
         engine, model_id = self._default_pair()
         model = self._catalog.find(engine, model_id)
         if model is None:
-            self._last_error = f"default model {model_id} is not in the catalog"
-            LOG.error(self._last_error)
+            LOG.error("default model %s is not in the catalog", model_id)
             self._spawn(self._abandon_revert(token))
             return
         self._spawn(
@@ -535,7 +528,6 @@ class NodeService:
             await self._drain_locked(drain_s)
         except ProcessError as exc:
             LOG.warning("switch to %s/%s abandoned: %s", engine, model.id, exc)
-            self._last_error = str(exc)
             if self._serving(*self._default_pair()):
                 self._clear_holder()
                 self._state = "ready"
@@ -574,12 +566,10 @@ class NodeService:
             await self._recover_locked(str(exc), failed=(engine, model.id))
             return
         self._state = "ready"
-        self._last_error = None
 
     def _stop_failed(self, exc: ProcessError) -> None:
         """The old child may still run, so keep the holder and stop here in error."""
         LOG.error("stopping the engine failed: %s", exc)
-        self._last_error = str(exc)
         self._state = "error"
         self._rearm_holder_after_failure()
 
@@ -633,7 +623,6 @@ class NodeService:
         except ProcessError as exc:
             self._stop_failed(exc)
             return
-        self._last_error = reason
         default = self._default_pair()
         model = self._catalog.find(*default)
         if model is None or failed == default:
@@ -652,8 +641,7 @@ class NodeService:
                 return
             self._clear_holder()
             self._state = "error"
-            self._last_error = f"{reason}; default revert failed: {exc}"
-            LOG.error(self._last_error)
+            LOG.error("%s; default revert failed: %s", reason, exc)
             return
         self._clear_holder()
         self._state = "ready"
@@ -676,7 +664,6 @@ class NodeService:
             expected = self._generation
             self._clear_engine_locked()
             self._state = "error"
-            self._last_error = f"engine exited with code {code}"
             try:
                 await child.cleanup_group()
             except ProcessError as exc:

@@ -211,58 +211,53 @@ def test_release_without_a_holder_is_204(tmp_path: Path) -> None:
 
 
 def test_drain_timeout_keeps_the_current_model_serving(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict[str, Any], str | None]:
+    async def scenario() -> dict[str, Any]:
         async with running_node(make_config(tmp_path)) as node:
             node.begin_request(True)
             _switch(node, SECOND_MODEL, drain_timeout_s=1)
             await settle(node)
             node.end_request(True)
-            return node.status(), node.last_error
+            return node.status()
 
-    status, last_error = asyncio.run(scenario())
+    status = asyncio.run(scenario())
 
     assert status["active_model"] == DEFAULT_MODEL
     assert status["state"] == "ready"
     assert status["holder"] is None
-    assert last_error is not None
-    assert "drain timed out" in last_error
 
 
 def test_failed_warmup_reverts_to_the_default_model(tmp_path: Path) -> None:
-    async def scenario() -> tuple[dict[str, Any], str | None]:
+    async def scenario() -> dict[str, Any]:
         async with running_node(make_config(tmp_path, llama_extra=SLOW_EXTRA)) as node:
             _switch(node, SLOW_MODEL, warmup_timeout_s=1)
             await settle(node)
-            return node.status(), node.last_error
+            return node.status()
 
-    status, last_error = asyncio.run(scenario())
+    status = asyncio.run(scenario())
 
     assert status["state"] == "ready"
     assert status["active_model"] == DEFAULT_MODEL
     assert status["holder"] is None
-    assert last_error is not None
-    assert "not ready after" in last_error
 
 
 def test_engine_crash_is_marked_and_the_default_restarts_after_backoff(tmp_path: Path) -> None:
     marker = tmp_path / "crash-once"
     extra = ("--crash-once-file", str(marker), "--exit-after", "0.6")
 
-    async def scenario() -> tuple[str, str | None, str, str | None]:
+    async def scenario() -> tuple[str, str, str]:
         config = make_config(tmp_path, llama_extra=extra)
         async with running_node(config, backoff=Backoff(base_s=0.5, cap_s=0.5)) as node:
             booted = node.state
             await _wait_for(lambda: node.state == "error")
-            error = node.last_error
+            crashed = node.state
             await _wait_for(lambda: node.state == "ready")
             status = node.status()
-            return booted, error, node.state, status["active_model"]
+            return booted, crashed, status["active_model"]
 
-    booted, error, final_state, active_model = asyncio.run(scenario())
+    booted, crashed, active_model = asyncio.run(scenario())
 
     assert booted == "ready"
-    assert error == "engine exited with code 3"
-    assert final_state == "ready"
+    assert crashed == "error"
     assert active_model == DEFAULT_MODEL
 
 
@@ -297,16 +292,15 @@ def test_an_engine_that_cannot_start_ends_in_error_not_switching(
     engine = replace(config.engines["llama-cpp"], command=command)
     broken = replace(config, engines={**config.engines, "llama-cpp": engine})
 
-    async def scenario() -> tuple[str, str | None, int]:
+    async def scenario() -> tuple[str, int]:
         async with running_node(broken) as node:
             with pytest.raises(NodeError) as raised:
                 node.begin_request(True)
-            return node.state, node.last_error, raised.value.status
+            return node.state, raised.value.status
 
-    state, last_error, status = asyncio.run(scenario())
+    state, status = asyncio.run(scenario())
 
     assert state == "error"
-    assert last_error is not None
     assert status == 503
 
 
