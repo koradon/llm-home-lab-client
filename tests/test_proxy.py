@@ -270,3 +270,27 @@ def test_an_engine_that_drops_mid_stream_gets_no_second_status(tmp_path: Path) -
 
     assert status == 200
     assert b"engine_unreachable" not in body
+
+
+def test_status_and_count_tokens_passthrough_forward_without_slot_pinning(tmp_path: Path) -> None:
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        status_resp = await client.get("/status", headers=AUTH)
+        status_body = await status_resp.json()
+
+        count_resp = await client.post(
+            "/v1/chat/completions/count_tokens",
+            json={"model": "gemma-4-e4b-it", "messages": [{"role": "user", "content": "hi"}]},
+            headers=AUTH,
+        )
+        count_body = await count_resp.json()
+        return status_resp.status, status_body, count_resp.status, count_body, node.status()
+
+    s_code, s_body, c_code, c_body, node_status = asyncio.run(_with_client(tmp_path, scenario))
+    forwarded = json.loads(c_body["body"])
+
+    assert s_code == 200
+    assert "model" in s_body
+    assert c_code == 200
+    assert forwarded["model"] == "gemma-4-e4b"
+    assert "id_slot" not in forwarded
+    assert node_status["lab_in_flight"] == 0
