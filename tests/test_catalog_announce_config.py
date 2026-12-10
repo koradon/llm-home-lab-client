@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -563,19 +564,21 @@ def test_proxy_rewrites_active_model_alias_to_canonical_id(tmp_path: Path) -> No
     config = make_config(tmp_path)
 
     async def scenario() -> dict[str, object]:
-        async with running_node(config) as node:
-            app = create_app(node, load_contract(), None)
-            async with TestServer(app) as server, aiohttp.ClientSession() as session:
-                async with session.post(
-                    f"http://127.0.0.1:{server.port}/v1/chat/completions",
-                    json={
-                        "model": "gemma-4-e4b-it",
-                        "messages": [{"role": "user", "content": "hi"}],
-                    },
-                ) as resp:
-                    assert resp.status == 200
-                    data: dict[str, object] = await resp.json()
-                    return data
+        async with (
+            running_node(config) as node,
+            TestServer(create_app(node, load_contract(), None)) as server,
+            aiohttp.ClientSession() as session,
+            session.post(
+                f"http://127.0.0.1:{server.port}/v1/chat/completions",
+                json={
+                    "model": "gemma-4-e4b-it",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            ) as resp,
+        ):
+            assert resp.status == 200
+            data: dict[str, object] = await resp.json()
+            return data
 
     data = asyncio.run(scenario())
     forwarded = json.loads(str(data["body"]))
