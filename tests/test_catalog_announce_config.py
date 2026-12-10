@@ -503,3 +503,81 @@ def test_catalog_find_resolves_aliases(tmp_path: Path) -> None:
 
     assert found is not None
     assert found.id == DEFAULT_MODEL
+
+
+def test_scan_splash_prefers_splash_resolved_assemblies_and_ignores_hf_drafts(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    hf = home / ".cache" / "huggingface" / "hub"
+    for repo in ("models--google--gemma-4-E4B-it-qat-q4_0-gguf", "models--incoai--DFlash2"):
+        snap = hf / repo / "snapshots" / "rev1"
+        snap.mkdir(parents=True)
+        (snap / "weights.gguf").write_bytes(b"w" * 16)
+
+    shard1 = (
+        hf
+        / "models--unsloth--Qwen4-35B-A3B-GGUF"
+        / "snapshots"
+        / "rev1"
+        / "UD-Q4_K_M"
+        / "part1.gguf"
+    )
+    shard1.parent.mkdir(parents=True)
+    shard1.write_bytes(b"q" * 64)
+
+    resolved = (
+        home / "Library" / "Application Support" / "Splash" / "models" / ".resolved" / "abc123"
+    )
+    resolved.mkdir(parents=True)
+    (resolved / "model.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "family": "Qwen4-35B-A3B",
+                "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+                "files": {
+                    "target/part1.gguf": {"bytes": 1073741824, "path": str(shard1)},
+                    "draft/model.safetensors": {"bytes": 500, "path": str(shard1)},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    models = scan_splash(hf, loaded_model="qwen4-35b-a3b", default_context_window=131072)
+
+    assert len(models) == 1
+    assert models[0].id == "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+    assert models[0].aliases == ("qwen4-35b-a3b", "Qwen4-35B-A3B")
+    assert models[0].weights_present is True
+    assert models[0].presence == "hot"
+    assert models[0].context_window == 131072
+    assert models[0].estimated_ram_gb == 1.0
+    assert models[0].tool_calling is True
+
+
+def test_proxy_rewrites_active_model_alias_to_canonical_id(tmp_path: Path) -> None:
+    from llm_home_lab_client.proxy import create_app
+
+    config = make_config(tmp_path)
+
+    async def scenario() -> dict[str, object]:
+        async with running_node(config) as node:
+            app = create_app(node, load_contract(), None)
+            async with TestServer(app) as server, aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"http://127.0.0.1:{server.port}/v1/chat/completions",
+                    json={
+                        "model": "gemma-4-e4b-it",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    data: dict[str, object] = await resp.json()
+                    return data
+
+    data = asyncio.run(scenario())
+    forwarded = json.loads(str(data["body"]))
+
+    assert forwarded["model"] == DEFAULT_MODEL
