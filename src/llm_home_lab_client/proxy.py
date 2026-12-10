@@ -19,11 +19,14 @@ from llm_home_lab_client.contract import validate_request_body
 from llm_home_lab_client.node import NodeError, NodeService, SlotLink, error_body
 
 CHAT_PATH = "/v1/chat/completions"
+COUNT_TOKENS_PATH = "/v1/chat/completions/count_tokens"
 PASSTHROUGH_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", CHAT_PATH),
+    ("POST", COUNT_TOKENS_PATH),
     ("GET", "/props"),
     ("GET", "/models"),
     ("GET", "/slots"),
+    ("GET", "/status"),
     ("POST", "/tokenize"),
     ("POST", "/apply-template"),
 )
@@ -170,6 +173,7 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
         return denied
     node = _node(request)
     is_lab_chat = request.method == "POST" and request.path == CHAT_PATH
+    is_count_tokens = request.method == "POST" and request.path == COUNT_TOKENS_PATH
     try:
         port = node.begin_request(is_lab_chat)
     except NodeError as exc:
@@ -180,6 +184,8 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
         payload = await request.read()
         if is_lab_chat:
             payload, link = await _pin_to_free_slot(node, payload)
+        elif is_count_tokens:
+            payload = _rewrite_model_alias(node, payload)
         if node.generation != generation:
             return web.json_response(
                 error_body("engine_unavailable", "the engine changed while the request was read"),
@@ -188,6 +194,23 @@ async def passthrough(request: web.Request) -> web.StreamResponse:
         return await _forward(request, port, payload)
     finally:
         node.end_request(is_lab_chat, link)
+
+
+def _rewrite_model_alias(node: NodeService, payload: bytes) -> bytes:
+    """Rewrite a model alias on a JSON request body to the active model's canonical ID."""
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return payload
+    if not isinstance(body, dict):
+        return payload
+    requested_model = body.get("model")
+    if isinstance(requested_model, str):
+        canonical = node.resolve_active_model(requested_model)
+        if canonical is not None:
+            body["model"] = canonical
+            return json.dumps(body).encode()
+    return payload
 
 
 async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, SlotLink | None]:
