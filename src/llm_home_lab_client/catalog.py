@@ -384,14 +384,106 @@ def scan_llama_cpp(
     return tuple(models)
 
 
+def _resolve_splash_models_dir(hf_cache: Path) -> Path | None:
+    env_dir = os.environ.get("SPLASH_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser() / "models"
+    if len(hf_cache.parts) >= 4 and hf_cache.parts[-3:] == (".cache", "huggingface", "hub"):
+        return hf_cache.parents[2] / "Library" / "Application Support" / "Splash" / "models"
+    return None
+
+
+def _scan_splash_assemblies(
+    models_dir: Path,
+    loaded_model: str | None,
+    *,
+    default_context_window: int,
+    live_context_window: int | None,
+) -> tuple[Model, ...]:
+    resolved_dir = models_dir / ".resolved"
+    models: list[Model] = []
+    seen_ids: set[str] = set()
+    for record_path in sorted(_listing(resolved_dir, "*/model.json")):
+        if not _checked(Path.is_file, record_path):
+            continue
+        try:
+            raw = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            LOG.error("splash model record %s is unreadable: %s", record_path, exc)
+            continue
+        if not isinstance(raw, dict):
+            continue
+        model_id = raw.get("model")
+        if not isinstance(model_id, str) or not model_id.strip() or model_id in seen_ids:
+            continue
+        seen_ids.add(model_id)
+
+        family = raw.get("family")
+        aliases_list: list[str] = []
+        if isinstance(family, str) and family.strip():
+            for candidate in (family.strip().lower(), family.strip()):
+                if candidate != model_id and candidate not in aliases_list:
+                    aliases_list.append(candidate)
+        aliases = tuple(aliases_list)
+
+        files = raw.get("files")
+        target_entries = [
+            entry
+            for key, entry in (files.items() if isinstance(files, dict) else ())
+            if isinstance(key, str) and key.startswith("target/") and isinstance(entry, dict)
+        ]
+        weights_present = bool(target_entries) and all(
+            isinstance(entry.get("path"), str) and _checked(Path.is_file, Path(entry["path"]))
+            for entry in target_entries
+        )
+        size_bytes = sum(
+            int(entry["bytes"])
+            for entry in target_entries
+            if isinstance(entry.get("bytes"), int) and entry["bytes"] > 0
+        )
+
+        is_hot = loaded_model is not None and (loaded_model == model_id or loaded_model in aliases)
+        context_window = (
+            live_context_window
+            if is_hot and live_context_window is not None and live_context_window > 0
+            else default_context_window
+        )
+        models.append(
+            Model(
+                id=model_id,
+                presence="hot" if is_hot else "cold",
+                weights_present=weights_present,
+                aliases=aliases,
+                context_window=context_window,
+                parallel=1,
+                tool_calling=True,
+                estimated_ram_gb=round(size_bytes / GIB, 2),
+                ram_measured=False,
+                model_path=model_id,
+            )
+        )
+    return tuple(models)
+
+
 def scan_splash(
     hf_cache: Path,
     loaded_model: str | None,
     *,
     default_context_window: int = DEFAULT_CONTEXT_WINDOW,
     live_context_window: int | None = None,
+    splash_models_dir: Path | None = None,
 ) -> tuple[Model, ...]:
-    """List models in the Hugging Face cache (``models--org--name`` directories)."""
+    """List Splash models from Splash's installed assemblies, or fall back to the HF cache."""
+    models_dir = (
+        splash_models_dir if splash_models_dir is not None else _resolve_splash_models_dir(hf_cache)
+    )
+    if models_dir is not None and _checked(Path.is_dir, models_dir / ".resolved"):
+        return _scan_splash_assemblies(
+            models_dir,
+            loaded_model,
+            default_context_window=default_context_window,
+            live_context_window=live_context_window,
+        )
     if not _checked(Path.is_dir, hf_cache):
         return ()
     models: list[Model] = []

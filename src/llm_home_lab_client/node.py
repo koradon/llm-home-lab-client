@@ -309,6 +309,15 @@ class NodeService:
     def generation(self) -> int:
         return self._generation
 
+    def resolve_active_model(self, requested: str) -> str | None:
+        """Map an alias of the currently active model to its canonical served model ID."""
+        if self._engine is None or self._model is None or requested == self._model:
+            return None
+        entry = self._catalog.find(self._engine, requested)
+        if entry is not None and entry.id == self._model:
+            return self._model
+        return None
+
     def begin_request(self, occupies_slot: bool) -> int:
         """Return the serving engine's port; count the request only when it occupies a slot."""
         engine = self._engine

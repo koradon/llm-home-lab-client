@@ -203,6 +203,11 @@ async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, S
     if not isinstance(body, dict):
         return payload, None
     body.pop("id_slot", None)
+    requested_model = body.get("model")
+    if isinstance(requested_model, str):
+        canonical = node.resolve_active_model(requested_model)
+        if canonical is not None:
+            body["model"] = canonical
     link = await node.link_slot()
     if link is not None:
         body["id_slot"] = link.slot_id
