@@ -24,7 +24,7 @@
     },
     {
       "name": "node",
-      "description": "Node capabilities, status, engine switching and holder release."
+      "description": "Node capabilities, status, engine switching, vacating and holder release."
     },
     {
       "name": "announce",
@@ -114,7 +114,7 @@
         ],
         "operationId": "switchNode",
         "summary": "Switch the active engine and model",
-        "description": "Requests a switch to the given engine and model on behalf of a holder. A request from the current holder while the same engine and model are active renews the holder TTL and answers 200. Otherwise the switch is accepted and answers 202. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation, so any caller with that token may act as any holder.",
+        "description": "Requests a switch to the given engine and model on behalf of a holder. A request from the current holder while the same engine and model are active renews the holder TTL and answers 200. Otherwise the switch is accepted and answers 202. The holder of a vacant node may switch it, which starts the requested engine and model. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation, so any caller with that token may act as any holder.",
         "requestBody": {
           "required": true,
           "content": {
@@ -192,6 +192,71 @@
         }
       }
     },
+    "/v1/node/vacate": {
+      "post": {
+        "tags": [
+          "node"
+        ],
+        "operationId": "vacateNode",
+        "summary": "Stop the engine and hold the node with no engine running",
+        "description": "Requests that the node stop its engine on behalf of a holder, so the machine's memory is free for other work while the holder keeps it. The node drains slot-occupying requests, stops the engine and its whole process group, and then reports state vacant with no active engine or model. Passthrough operations answer 503 while no engine runs. The holder TTL starts once the node is vacant. A request from the current holder while the node is vacant renews the holder TTL and answers 200. Otherwise the vacate is accepted and answers 202. The holder of a switched model may vacate without releasing first, and the holder of a vacant node may switch it to a model. A release by the holder, a forced release, or the passing of holder_expires_at starts the default engine and model again. A drain timeout abandons the vacate: the node keeps or returns to the default engine and model, and the holder is cleared. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation. The holder is kept in memory only: a restarted node program boots the default engine and model.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VacateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The holder's TTL was renewed; the node was already vacant for this holder.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The vacate was accepted; a drain or unload is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/InvalidBearer"
+          },
+          "409": {
+            "description": "Another holder currently holds the node, or a transition is in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request body is malformed: not JSON, or it fails the vacate request schema.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/node/release": {
       "post": {
         "tags": [
@@ -199,7 +264,7 @@
         ],
         "operationId": "releaseNode",
         "summary": "Release the holder",
-        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, which means the release started a revert of a held node. Answers 204 when there is no holder to release, including after the holder has lapsed and the node has reverted, and when the node was released immediately. Answers 403 when the holder does not match and force is not set. Any caller with the valid shared bearer token may set force, and the shared secret can force-release a node held by any holder. A missing or invalid bearer token gets 403 on every node operation, and a holder mismatch with force not set also gets 403. When holder_expires_at passes, the node reverts to the default model and clears the holder without a release call.",
+        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, which means the release started a revert of a held node. Releasing a vacant node starts the default engine and model and answers 202. Answers 204 when there is no holder to release, including after the holder has lapsed and the node has reverted, and when the node was released immediately. Answers 403 when the holder does not match and force is not set. Any caller with the valid shared bearer token may set force, and the shared secret can force-release a node held by any holder. A missing or invalid bearer token gets 403 on every node operation, and a holder mismatch with force not set also gets 403. When holder_expires_at passes, the node reverts to the default model and clears the holder without a release call.",
         "requestBody": {
           "required": true,
           "content": {
@@ -872,8 +937,10 @@
               "ready",
               "draining",
               "releasing",
+              "vacant",
               "error"
-            ]
+            ],
+            "description": "vacant: the engine is stopped on behalf of the holder after POST /v1/node/vacate. No engine serves until a release, a forced release or the holder's expiry starts the default again."
           },
           "ready": {
             "type": "boolean"
@@ -978,6 +1045,29 @@
             "type": "integer",
             "minimum": 1,
             "description": "Warmup timeout in seconds. Defaults to policy.warm_switch_timeout_s, or policy.cold_warmup_timeout_s when the model is cold."
+          }
+        }
+      },
+      "VacateRequest": {
+        "type": "object",
+        "required": [
+          "holder"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "holder": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ttl_s": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Holder TTL in seconds, counted from the moment the node is vacant. Defaults to policy.default_holder_ttl_s."
+          },
+          "drain_timeout_s": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Drain timeout in seconds. Defaults to policy.drain_timeout_s."
           }
         }
       },

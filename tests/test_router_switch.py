@@ -1,10 +1,16 @@
-"""D7 router-mode switch tests: intra-engine swap without restart and post-engine-switch load."""
+"""D7 router-mode switch tests: intra-engine swap without restart and post-engine-switch load.
+
+A vacate stops the router process as a whole, so a borrowed node keeps no model in memory.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
+
+import pytest
 
 from llm_home_lab_client.config import EngineConfig, NodeConfig, Policy
 from tests.support import (
@@ -248,3 +254,36 @@ def test_intra_engine_router_load_failure_recovers_default_without_killing_route
     loads = _read_loads(load_log)
     assert [model for _, model in loads] == [DEFAULT_MODEL, SECOND_MODEL, DEFAULT_MODEL]
     assert len({pid for pid, _ in loads}) == 1
+
+
+def test_vacate_stops_the_whole_router_and_release_loads_the_default_in_a_new_one(
+    tmp_path: Path,
+) -> None:
+    load_log = tmp_path / "loads.log"
+    config = _make_router_config(tmp_path, load_log, load_delay=0.05)
+
+    async def scenario() -> tuple[int, dict[str, object], dict[str, object]]:
+        async with running_node(config) as node:
+            child = node._child
+            assert child is not None and child._proc is not None
+            router_pid = child._proc.pid
+
+            node.vacate(holder=HOLDER, ttl_s=None, drain_timeout_s=None)
+
+            await settle(node)
+            vacant = node.status()
+            node.release(holder=HOLDER, force=False)
+            await settle(node)
+            return router_pid, vacant, node.status()
+
+    router_pid, vacant, released = asyncio.run(scenario())
+
+    assert vacant["state"] == "vacant"
+    with pytest.raises(ProcessLookupError):
+        os.kill(router_pid, 0)
+    assert released["state"] == "ready"
+    assert released["active_model"] == DEFAULT_MODEL
+    loads = _read_loads(load_log)
+    assert [model for _, model in loads] == [DEFAULT_MODEL, DEFAULT_MODEL]
+    assert loads[0][0] == str(router_pid)
+    assert loads[1][0] != str(router_pid)

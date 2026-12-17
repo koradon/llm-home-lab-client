@@ -66,6 +66,7 @@ def create_app(node: NodeService, document: dict[str, Any], token: str | None) -
     app.router.add_get("/v1/node/capabilities", capabilities)
     app.router.add_get("/v1/node/status", status)
     app.router.add_post("/v1/node/switch", switch)
+    app.router.add_post("/v1/node/vacate", vacate)
     app.router.add_post("/v1/node/release", release)
     for method, path in PASSTHROUGH_ROUTES:
         app.router.add_route(method, path, passthrough)
@@ -146,6 +147,23 @@ async def switch(request: web.Request) -> web.Response:
             ttl_s=body.get("ttl_s"),
             drain_timeout_s=body.get("drain_timeout_s"),
             warmup_timeout_s=body.get("warmup_timeout_s"),
+        )
+    except NodeError as exc:
+        return _node_error(exc)
+    return web.json_response(payload, status=code)
+
+
+async def vacate(request: web.Request) -> web.Response:
+    if (denied := _denied(request)) is not None:
+        return denied
+    body = await _valid_body(request, "/v1/node/vacate")
+    if isinstance(body, web.Response):
+        return body
+    try:
+        code, payload = _node(request).vacate(
+            holder=body["holder"],
+            ttl_s=body.get("ttl_s"),
+            drain_timeout_s=body.get("drain_timeout_s"),
         )
     except NodeError as exc:
         return _node_error(exc)
