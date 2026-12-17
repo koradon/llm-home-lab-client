@@ -10,8 +10,6 @@ import os
 import sys
 from pathlib import Path
 
-import pytest
-
 from llm_home_lab_client.config import EngineConfig, NodeConfig, Policy
 from tests.support import (
     DEFAULT_MODEL,
@@ -109,6 +107,14 @@ def _make_router_config(
         },
         paths=paths,
     )
+
+
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def _read_loads(load_log: Path) -> list[tuple[str, str]]:
@@ -262,7 +268,7 @@ def test_vacate_stops_the_whole_router_and_release_loads_the_default_in_a_new_on
     load_log = tmp_path / "loads.log"
     config = _make_router_config(tmp_path, load_log, load_delay=0.05)
 
-    async def scenario() -> tuple[int, dict[str, object], dict[str, object]]:
+    async def scenario() -> tuple[int, bool, dict[str, object], dict[str, object]]:
         async with running_node(config) as node:
             child = node._child
             assert child is not None and child._proc is not None
@@ -272,15 +278,15 @@ def test_vacate_stops_the_whole_router_and_release_loads_the_default_in_a_new_on
 
             await settle(node)
             vacant = node.status()
+            router_running = _process_exists(router_pid)
             node.release(holder=HOLDER, force=False)
             await settle(node)
-            return router_pid, vacant, node.status()
+            return router_pid, router_running, vacant, node.status()
 
-    router_pid, vacant, released = asyncio.run(scenario())
+    router_pid, router_running, vacant, released = asyncio.run(scenario())
 
     assert vacant["state"] == "vacant"
-    with pytest.raises(ProcessLookupError):
-        os.kill(router_pid, 0)
+    assert not router_running
     assert released["state"] == "ready"
     assert released["active_model"] == DEFAULT_MODEL
     loads = _read_loads(load_log)

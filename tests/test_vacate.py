@@ -62,7 +62,7 @@ def _process_exists(pid: int) -> bool:
 
 
 def test_vacate_stops_the_engine_and_holds_the_node_vacant(tmp_path: Path) -> None:
-    async def scenario() -> tuple[int, int, dict[str, Any], dict[str, Any], FakeClock]:
+    async def scenario() -> tuple[int, bool, dict[str, Any], dict[str, Any], FakeClock]:
         clock = FakeClock()
         async with running_node(make_config(tmp_path), clock=clock) as node:
             engine_pid = _engine_pid(node)
@@ -70,14 +70,14 @@ def test_vacate_stops_the_engine_and_holds_the_node_vacant(tmp_path: Path) -> No
             code, accepted = _vacate(node)
 
             await settle(node)
-            return code, engine_pid, accepted, node.status(), clock
+            return code, _process_exists(engine_pid), accepted, node.status(), clock
 
-    code, engine_pid, accepted, status, clock = asyncio.run(scenario())
+    code, engine_running, accepted, status, clock = asyncio.run(scenario())
 
     assert code == 202
     assert accepted["state"] == "draining"
     validate_response_body(DOCUMENT, "/v1/node/vacate", "post", "202", accepted)
-    assert not _process_exists(engine_pid)
+    assert not engine_running
     assert status["state"] == "vacant"
     assert status["ready"] is False
     assert status["active_engine"] is None
@@ -277,7 +277,7 @@ def test_the_holder_of_a_vacant_node_may_switch_it_to_a_model(tmp_path: Path) ->
 
 
 def test_the_holder_of_a_switched_model_may_vacate_without_releasing(tmp_path: Path) -> None:
-    async def scenario() -> tuple[int, dict[str, Any]]:
+    async def scenario() -> tuple[int, bool, dict[str, Any]]:
         async with running_node(make_config(tmp_path)) as node:
             node.switch(
                 engine="llama-cpp",
@@ -293,12 +293,12 @@ def test_the_holder_of_a_switched_model_may_vacate_without_releasing(tmp_path: P
             code, _ = _vacate(node)
 
             await settle(node)
-            assert not _process_exists(second_model_pid)
-            return code, node.status()
+            return code, _process_exists(second_model_pid), node.status()
 
-    code, status = asyncio.run(scenario())
+    code, second_model_running, status = asyncio.run(scenario())
 
     assert code == 202
+    assert not second_model_running
     assert status["state"] == "vacant"
     assert status["active_model"] is None
     assert status["holder"] == HOLDER
