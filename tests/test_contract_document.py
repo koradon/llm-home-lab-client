@@ -11,6 +11,7 @@ EXPECTED_OPERATIONS = {
     ("get", "/v1/node/capabilities"),
     ("get", "/v1/node/status"),
     ("post", "/v1/node/switch"),
+    ("post", "/v1/node/vacate"),
     ("post", "/v1/node/release"),
     ("post", "/v1/nodes/announce"),
     ("post", "/v1/chat/completions"),
@@ -34,6 +35,7 @@ NODE_PATHS = {
     "/v1/node/capabilities",
     "/v1/node/status",
     "/v1/node/switch",
+    "/v1/node/vacate",
     "/v1/node/release",
     "/v1/nodes/announce",
 }
@@ -110,10 +112,11 @@ def test_node_operations_are_not_tagged_passthrough(document: dict[str, Any]) ->
     ("method", "path", "statuses"),
     [
         ("post", "/v1/node/switch", {"202", "200", "400", "404", "409", "412"}),
+        ("post", "/v1/node/vacate", {"200", "202", "400", "403", "409"}),
         ("post", "/v1/node/release", {"202", "204", "400", "403"}),
     ],
 )
-def test_switch_and_release_declare_their_statuses(
+def test_node_moves_declare_their_statuses(
     document: dict[str, Any], method: str, path: str, statuses: set[str]
 ) -> None:
     responses = set(document["paths"][path][method]["responses"])

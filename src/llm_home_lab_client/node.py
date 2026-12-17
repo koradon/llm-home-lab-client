@@ -1,8 +1,9 @@
 """The node supervisor: one engine serves at a time, behind a holder TTL.
 
 Boot and every expiry or release land on the default engine and model. A switch moves through
-drain, unload, load and warmup. Transitions are serialized by one lock, and a failed transition
-reverts to the default model.
+drain, unload, load and warmup. A vacate moves through drain and unload and leaves no engine
+running, state ``vacant``, until the holder releases or expires. Transitions are serialized by
+one lock, and a failed transition reverts to the default model.
 """
 
 from __future__ import annotations
@@ -250,12 +251,7 @@ class NodeService:
             raise NodeError(404, "unknown_model", f"model {model!r} is not known to {engine!r}")
         if not target.weights_present:
             raise NodeError(412, "weights_missing", f"weights for {model!r} are not present")
-        if self._holder is not None and self._holder != holder:
-            raise NodeError(409, "held_by_other", f"node is held by {self._holder!r}")
-        if self._revert_token is not None:
-            raise NodeError(409, "transition_in_progress", "a revert to the default is pending")
-        if self._state not in ("ready", "error") or self._lock.locked():
-            raise NodeError(409, "transition_in_progress", "a transition is in progress")
+        self._refuse_unless_free_for(holder)
 
         ttl = ttl_s or self._config.policy.default_holder_ttl_s
         if self._holder == holder and self._state == "ready" and self._serving(engine, model):
@@ -274,6 +270,33 @@ class NodeService:
         self._spawn(
             self._transition(engine, target, float(drain), float(warm), holder=holder, ttl_s=ttl)
         )
+        return 202, self.status()
+
+    def vacate(
+        self, *, holder: str, ttl_s: int | None, drain_timeout_s: int | None
+    ) -> tuple[int, dict[str, Any]]:
+        """Stop the engine and hold the node for ``holder`` with no engine running.
+
+        Answers 200 when the holder renews a node that is already vacant for it, and 202 when
+        the drain and unload start. The TTL is armed once the node is vacant, so a slow drain
+        cannot expire the holder before the engine has stopped.
+        """
+        self.expire_holder()
+        self._refuse_unless_free_for(holder)
+
+        ttl = ttl_s or self._config.policy.default_holder_ttl_s
+        if self._holder == holder and self._state == "vacant":
+            self._holder_expires = self._now() + timedelta(seconds=ttl)
+            return 200, self.status()
+
+        self._holder = holder
+        self._holder_expires = None
+        drain = drain_timeout_s or self._config.policy.drain_timeout_s
+        if not self._child_running():
+            self._generation += 1
+        self._state = "draining"
+        self._set_stage("drain")
+        self._spawn(self._vacate(float(drain), holder=holder, ttl_s=ttl))
         return 202, self.status()
 
     def release(self, *, holder: str, force: bool) -> int:
@@ -474,6 +497,15 @@ class NodeService:
     def _clear_stage(self) -> None:
         self._stage = None
 
+    def _refuse_unless_free_for(self, holder: str) -> None:
+        """Refuse a switch or vacate while another holder holds the node or a move is running."""
+        if self._holder is not None and self._holder != holder:
+            raise NodeError(409, "held_by_other", f"node is held by {self._holder!r}")
+        if self._revert_token is not None:
+            raise NodeError(409, "transition_in_progress", "a revert to the default is pending")
+        if self._state not in ("ready", "vacant", "error") or self._lock.locked():
+            raise NodeError(409, "transition_in_progress", "a transition is in progress")
+
     def _clear_holder(self) -> None:
         self._holder = None
         self._holder_expires = None
@@ -558,6 +590,36 @@ class NodeService:
                 self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
+    async def _vacate(self, drain_s: float, *, holder: str, ttl_s: int) -> None:
+        async with self._lock:
+            try:
+                if self._other_revert_pending(None):
+                    self._state = "releasing"
+                elif await self._drain_or_abandon_locked(drain_s, "vacate", None):
+                    await self._vacate_locked()
+                if self._holder == holder and self._state == "vacant":
+                    self._holder_expires = self._now() + timedelta(seconds=ttl_s)
+            finally:
+                self._rearm_holder_after_failure()
+                self._clear_stage()
+        await self.refresh_catalog(announce_change=True)
+
+    async def _vacate_locked(self) -> None:
+        """Stop the engine's whole process group, so its memory is free while the node is held.
+
+        A router engine is stopped as a whole too, not asked to unload its model, so nothing it
+        started keeps memory.
+        """
+        try:
+            await self._stop_child_locked()
+        except ProcessError as exc:
+            self._stop_failed(exc)
+            return
+        if self._other_revert_pending(None):
+            self._state = "releasing"
+            return
+        self._state = "vacant"
+
     async def _abandon_revert(self, token: object) -> None:
         async with self._lock:
             try:
@@ -583,13 +645,24 @@ class NodeService:
     async def _switch_locked(
         self, engine: str, model: Model, drain_s: float, warm_s: float, revert: object | None
     ) -> None:
+        if await self._drain_or_abandon_locked(drain_s, f"switch to {engine}/{model.id}", revert):
+            await self._activate_locked(engine, model, warm_s, revert=revert)
+
+    async def _drain_or_abandon_locked(
+        self, drain_s: float, move: str, revert: object | None
+    ) -> bool:
+        """Drain before a switch or vacate. Return True when the move may go on.
+
+        A drain timeout abandons the move: the node keeps serving the default and drops the
+        holder, or, serving another model, starts a revert to the default.
+        """
         try:
             await self._drain_locked(drain_s)
         except ProcessError as exc:
-            LOG.warning("switch to %s/%s abandoned: %s", engine, model.id, exc)
+            LOG.warning("%s abandoned: %s", move, exc)
             if self._other_revert_pending(revert):
                 self._state = "releasing"
-                return
+                return False
             if self._serving(*self._default_pair()):
                 self._clear_holder()
                 self._state = "ready"
@@ -597,11 +670,11 @@ class NodeService:
                 self._state = "error"
                 if self._revert_token is None or self._revert_token is revert:
                     self._schedule_revert()
-            return
+            return False
         if self._other_revert_pending(revert):
             self._state = "releasing"
-            return
-        await self._activate_locked(engine, model, warm_s, revert=revert)
+            return False
+        return True
 
     async def _drain_locked(self, timeout_s: float) -> None:
         """Wait for slot-occupying requests to finish. New ones are refused while draining."""

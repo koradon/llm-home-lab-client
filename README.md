@@ -2,14 +2,27 @@
 
 Node-side client for the llm-home-lab OpenAPI v1 contract.
 
-- `contract/openapi-v1.json` is the only contract source for `contract_version` `"1"`. Nothing here edits it.
+- `contract/openapi-v1.json` is the only contract source for `contract_version` `"1"`. The node program reads it and never writes it.
 - `src/llm_home_lab_client` loads the contract and runs the node service:
-  - supervisor: starts the default llama.cpp engine, switches models through `POST /v1/node/switch`, and stops child engines by killing their process group;
+  - supervisor: starts the default llama.cpp engine, switches models through `POST /v1/node/switch`, stops the engine for a holder through `POST /v1/node/vacate`, and stops child engines by killing their process group;
   - proxy on `0.0.0.0:8081`: public `/health`, and the node operations and engine passthrough behind one shared bearer token;
   - catalog and passive telemetry: scans `models.ini`, the GGUF cache, the Hugging Face cache, and splash's `/ready` and `/status`; reads memory pressure, swap, and slot counts without blocking requests;
   - announce client: `POST /v1/nodes/announce` to the gateway at start and on each catalog change;
   - a bounded `brew update && brew upgrade` at service start.
 - `node.toml` is a documentation example. Every host, path and command in it is a placeholder. The bearer token is not stored in it: `node.token_env` names the environment variable that holds it.
+
+## Lending a node with no engine running
+
+`POST /v1/node/vacate` frees a node's memory for other work, such as a measurement that needs the whole machine, while the node program keeps the node:
+
+    curl -X POST -H "Authorization: Bearer $LLM_HOME_LAB_TOKEN" -H 'Content-Type: application/json' \
+      -d '{"holder": "lab-gateway", "ttl_s": 180}' http://node-a.example:8081/v1/node/vacate
+
+- The node answers 202, drains slot-occupying requests, stops the engine's whole process group (a llama-server router included), and then reports `state: "vacant"` on `GET /v1/node/status`, with no active engine or model. Wait for `vacant` before starting the other work.
+- Chat completions and the other passthrough paths answer 503 while the node is vacant.
+- The holder TTL (`ttl_s`, default `policy.default_holder_ttl_s`) starts once the node is vacant. The same holder renews it by sending the same call again, which answers 200. Another holder gets 409.
+- `POST /v1/node/release` by the holder, a release with `"force": true`, or the TTL running out starts the default engine and model again. The holder of a vacant node may also switch it straight to a model.
+- The holder lives in memory only. If the node program restarts while the node is vacant, it boots the default engine and model.
 
 Run the service on a node, with the token in the environment:
 
