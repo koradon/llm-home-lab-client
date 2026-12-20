@@ -25,7 +25,7 @@ from llm_home_lab_client.config import NodeConfig, load_config
 from llm_home_lab_client.contract import load_contract
 from llm_home_lab_client.node import NodeService
 from llm_home_lab_client.process import run_command
-from llm_home_lab_client.proxy import create_app
+from llm_home_lab_client.proxy import create_app, create_runner
 from llm_home_lab_client.telemetry import HostTelemetry, read_hardware
 
 LOG = logging.getLogger("llm_home_lab_client")
@@ -115,7 +115,10 @@ async def run(config: NodeConfig, token: str | None) -> None:
             hardware=await read_hardware(run_command),
             on_catalog_change=announce_change,
         )
-        runner = web.AppRunner(create_app(node, load_contract(), token))
+        app = create_app(
+            node, load_contract(), token, idle_read_timeout_s=config.idle_read_timeout_s
+        )
+        runner = create_runner(app)
         await runner.setup()
         background: list[asyncio.Task[None]] = []
         try:

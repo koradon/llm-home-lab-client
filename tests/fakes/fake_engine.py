@@ -3,6 +3,11 @@
 It is a stdlib HTTP server with the endpoint shapes the node reads. It never loads a model.
 Slot state is in memory: lab chats mark the slot named by ``id_slot`` while they work, and
 ``POST /control/processing`` lets a test put a foreign request on chosen slots.
+
+``--chat-queue`` stands in for prompt evaluation: nothing is sent while it runs. ``--chat-stall``
+pauses a chat reply after its first half. During both the fake watches the connection, and with
+``--chat-log`` it writes one line per chat event: ``received``, ``answered``, and
+``closed-before-first-token`` or ``closed-mid-body`` when the caller closed the connection.
 """
 
 from __future__ import annotations
@@ -10,7 +15,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -20,6 +27,7 @@ from typing import Any
 
 SLOW_FOREVER_S = 3600.0
 CHAT_PATH = "/v1/chat/completions"
+WATCH_S = 0.02
 
 
 class SlotState:
@@ -77,6 +85,8 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--chat-queue", type=float, default=0.0)
     parser.add_argument("--chat-work", type=float, default=0.0)
     parser.add_argument("--chat-body-delay", type=float, default=0.0)
+    parser.add_argument("--chat-stall", type=float, default=0.0)
+    parser.add_argument("--chat-log", default=None)
     parser.add_argument("--models-preset", default=None)
     parser.add_argument("--fail-load-model", default=None)
     parser.add_argument("--load-delay", type=float, default=0.0)
@@ -156,6 +166,13 @@ class RouterState:
             }
 
 
+def _log_chat(path: str | None, event: str) -> None:
+    if path is None:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"{event}\n")
+
+
 def _make_handler(
     args: argparse.Namespace, started: float, slots: SlotState, router: RouterState | None
 ) -> type[BaseHTTPRequestHandler]:
@@ -181,6 +198,20 @@ def _make_handler(
             self.send_header("Content-Length", str(length))
             self.end_headers()
             self.wfile.flush()
+
+        def _closed_within(self, seconds: float) -> bool:
+            """Wait ``seconds``; return True as soon as the caller closes the connection."""
+            deadline = time.monotonic() + seconds
+            while (remaining := deadline - time.monotonic()) > 0:
+                readable, _, _ = select.select([self.connection], [], [], min(remaining, WATCH_S))
+                if not readable:
+                    continue
+                try:
+                    if not self.connection.recv(1, socket.MSG_PEEK):
+                        return True
+                except ConnectionError:
+                    return True
+            return False
 
         def _echo(self) -> dict[str, Any]:
             return {
@@ -244,14 +275,25 @@ def _make_handler(
             except ValueError:
                 body = {}
             slot = body.get("id_slot", 0) if isinstance(body, dict) else 0
-            time.sleep(args.chat_queue)
+            _log_chat(args.chat_log, "received")
+            if self._closed_within(args.chat_queue):
+                _log_chat(args.chat_log, "closed-before-first-token")
+                self.close_connection = True
+                return
             slots.start_lab(slot)
             time.sleep(args.chat_work)
             slots.end_lab(slot)
             data = json.dumps({**self._echo(), "body": raw, "slot": slot}).encode()
             self._headers(200, len(data))
             time.sleep(args.chat_body_delay)
-            self.wfile.write(data)
+            half = len(data) // 2
+            self.wfile.write(data[:half])
+            if self._closed_within(args.chat_stall):
+                _log_chat(args.chat_log, "closed-mid-body")
+                self.close_connection = True
+                return
+            self.wfile.write(data[half:])
+            _log_chat(args.chat_log, "answered")
 
     return Handler
 

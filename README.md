@@ -35,6 +35,18 @@ The node refuses to start without a bearer token when `proxy.listen_host` is not
 - `POST /v1/node/release` by the holder, a release with `"force": true`, or the TTL running out starts the default engine and model again. The holder of a vacant node may also switch it straight to a model.
 - The holder lives in memory only. If the node program restarts while the node is vacant, it boots the default engine and model.
 
+## Drains, forced releases and callers who hang up
+
+Before a switch or vacate the node drains: it refuses new chats and waits for the lab chats it already forwarded (`lab_in_flight`). It never waits past the drain deadline, `drain_timeout_s`, at most 3600 seconds:
+
+- At the deadline the node stops the chats still in flight and abandons the switch or vacate: it keeps or returns to the default engine and model and clears the holder.
+- A release with `"force": true` does not wait at all, during a drain included: it stops the chats in flight and returns the node to the default engine and model.
+- A stopped chat whose reply has not started answers 503 with `engine_unavailable`. One whose reply has started ends early, so the caller reads it as incomplete.
+
+A caller that hangs up closes its request to the engine at once, during prompt evaluation too, instead of holding an engine slot until the first token.
+
+`idle_read_timeout_s` in `[proxy]` ends a forwarded reply when the engine sends nothing for that many seconds after the reply's first bytes; the caller reads the reply as incomplete. It takes any positive number of seconds and defaults to 300. The wait for the first bytes, which covers prompt evaluation, has no limit.
+
 Run the service on a node, with the token in the environment:
 
     LLM_HOME_LAB_TOKEN=... uv run llm-home-lab-node --config /path/to/node.toml

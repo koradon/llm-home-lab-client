@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -19,6 +20,7 @@ from llm_home_lab_client.contract import TimingCeilings, timing_ceilings
 LOG = logging.getLogger(__name__)
 MANAGED_KIND = "managed"
 LOOPBACK_NAME = "localhost"
+DEFAULT_IDLE_READ_TIMEOUT_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class NodeConfig:
     engines: dict[str, EngineConfig]
     paths: Paths
     allow_unauthenticated: bool = False
+    idle_read_timeout_s: float = DEFAULT_IDLE_READ_TIMEOUT_S
 
     @property
     def listens_on_loopback(self) -> bool:
@@ -138,6 +141,21 @@ def _allow_unauthenticated(proxy: dict[str, Any]) -> bool:
     return value
 
 
+def _idle_read_timeout(proxy: dict[str, Any]) -> float:
+    value = proxy.get("idle_read_timeout_s", DEFAULT_IDLE_READ_TIMEOUT_S)
+    # bool is an int, so true would otherwise read as one second.
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(
+            f"proxy.idle_read_timeout_s must be a positive number of seconds, not {value!r}"
+        )
+    return float(value)
+
+
 def load_config(path: Path) -> NodeConfig:
     """Parse node.toml at ``path``, check the policy names a managed engine, bound its timings."""
     with path.open("rb") as handle:
@@ -170,4 +188,5 @@ def load_config(path: Path) -> NodeConfig:
             hf_cache=Path(str(paths["hf_cache"])).expanduser(),
         ),
         allow_unauthenticated=_allow_unauthenticated(proxy),
+        idle_read_timeout_s=_idle_read_timeout(proxy),
     )

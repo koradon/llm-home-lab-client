@@ -4,6 +4,9 @@ Boot and every expiry or release land on the default engine and model. A switch 
 drain, unload, load and warmup. A vacate moves through drain and unload and leaves no engine
 running, state ``vacant``, until the holder releases or expires. Transitions are serialized by
 one lock, and a failed transition reverts to the default model.
+
+A drain waits for lab chats, but never past its deadline: the chats still in flight then are
+cut, and so are the ones a forced release finds, so one stuck chat cannot hold the lock.
 """
 
 from __future__ import annotations
@@ -159,6 +162,7 @@ class NodeService:
         self._stage: str | None = None
         self._stage_started = 0.0
         self._lab_in_flight = 0
+        self._relays: set[asyncio.Task[Any]] = set()
         self._links: list[SlotLink] = []
         self._foreign_in_flight = 0
         self._engine_slots: int | None = None
@@ -323,7 +327,11 @@ class NodeService:
         return 202, self.status()
 
     def release(self, *, holder: str, force: bool) -> int:
-        """Return 204 when nothing needs to run, 202 when a revert started, 403 on mismatch."""
+        """Return 204 when nothing needs to run, 202 when a revert started, 403 on mismatch.
+
+        A forced release does not wait for lab chats in flight: it cuts them, so a running drain
+        ends now and the revert's own drain finds nothing to wait for.
+        """
         self.expire_holder()
         if self._holder is None:
             return 204
@@ -335,6 +343,8 @@ class NodeService:
         self._holder_expires = None
         if self._revert_token is None:
             self._schedule_revert()
+        if force:
+            self._cut_relays("forced release")
         return 202
 
     def expire_holder(self) -> None:
@@ -378,6 +388,15 @@ class NodeService:
             self._lab_in_flight -= 1
         if link is not None and link in self._links:
             self._links.remove(link)
+
+    def hold_relay(self, relay: asyncio.Task[Any]) -> None:
+        """Keep the task relaying one counted lab chat, so a drain can cut it.
+
+        The caller registers it in the same step as ``begin_request``, so every chat a drain
+        counts can be cut. Cutting cancels the task; ``end_request`` stays the caller's job.
+        """
+        self._relays.add(relay)
+        relay.add_done_callback(self._relays.discard)
 
     async def link_slot(self) -> SlotLink | None:
         """Pick a free slot from the engine's latest slot list and link one lab chat to it.
@@ -533,6 +552,14 @@ class NodeService:
         self._holder = None
         self._holder_expires = None
 
+    def _cut_relays(self, reason: str) -> None:
+        relays = [relay for relay in self._relays if not relay.done()]
+        if not relays:
+            return
+        LOG.warning("cutting %d lab chat request(s) in flight: %s", len(relays), reason)
+        for relay in relays:
+            relay.cancel()
+
     def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
         task: asyncio.Task[None] = asyncio.create_task(coro)
         self._tasks.add(task)
@@ -681,8 +708,9 @@ class NodeService:
     ) -> bool:
         """Drain before a switch or vacate. Return True when the move may go on.
 
-        A drain timeout abandons the move: the node keeps serving the default and drops the
-        holder, or, serving another model, starts a revert to the default.
+        A drain timeout cuts the lab chats still in flight and abandons the move: the node keeps
+        serving the default and drops the holder, or, serving another model, starts a revert to
+        the default, whose drain then finds nothing left to wait for.
         """
         try:
             await self._drain_locked(drain_s)
@@ -705,16 +733,20 @@ class NodeService:
         return True
 
     async def _drain_locked(self, timeout_s: float) -> None:
-        """Wait for slot-occupying requests to finish. New ones are refused while draining."""
+        """Wait for slot-occupying requests to finish. New ones are refused while draining.
+
+        At the deadline the requests still in flight are cut, so none outlives the drain.
+        """
         self._state = "draining"
         self._set_stage("drain")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
         while self._lab_in_flight > 0:
             if loop.time() >= deadline:
+                in_flight = self._lab_in_flight
+                self._cut_relays(f"drain deadline of {timeout_s:g}s passed")
                 raise ProcessError(
-                    f"drain timed out after {timeout_s:g}s with "
-                    f"{self._lab_in_flight} requests in flight"
+                    f"drain timed out after {timeout_s:g}s with {in_flight} requests in flight"
                 )
             await asyncio.sleep(POLL_S)
 

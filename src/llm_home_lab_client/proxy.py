@@ -5,21 +5,30 @@ token serves every operation openly; startup allows that only on a loopback list
 with ``proxy.allow_unauthenticated``. Request bodies for node operations are checked against
 the contract before they reach the node. Passthrough requests are forwarded to the active
 engine on 127.0.0.1 with ``Host`` rewritten to ``127.0.0.1``.
+
+Each forwarded request runs in a relay task that ends its engine request whenever it stops early:
+when the caller hangs up, when the node cuts a lab chat during a drain, or when the engine sends
+nothing for ``idle_read_timeout_s`` after its reply has started.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
+import logging
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
 from aiohttp import web
 from jsonschema import ValidationError
 
+from llm_home_lab_client.config import DEFAULT_IDLE_READ_TIMEOUT_S
 from llm_home_lab_client.contract import validate_request_body
 from llm_home_lab_client.node import NodeError, NodeService, SlotLink, error_body
 
+LOG = logging.getLogger(__name__)
 CHAT_PATH = "/v1/chat/completions"
 COUNT_TOKENS_PATH = "/v1/chat/completions/count_tokens"
 PASSTHROUGH_ROUTES: tuple[tuple[str, str], ...] = (
@@ -54,14 +63,22 @@ NODE_KEY = web.AppKey("node", NodeService)
 TOKEN_KEY = web.AppKey("token", str)
 DOCUMENT_KEY = web.AppKey("document", dict)
 UPSTREAM_KEY = web.AppKey("upstream", aiohttp.ClientSession)
+IDLE_READ_KEY = web.AppKey("idle_read_timeout_s", float)
 
 
-def create_app(node: NodeService, document: dict[str, Any], token: str | None) -> web.Application:
+def create_app(
+    node: NodeService,
+    document: dict[str, Any],
+    token: str | None,
+    *,
+    idle_read_timeout_s: float = DEFAULT_IDLE_READ_TIMEOUT_S,
+) -> web.Application:
     """Build the aiohttp application. ``document`` is the loaded contract used for validation."""
     app = web.Application(client_max_size=MAX_BODY_BYTES)
     app[NODE_KEY] = node
     app[TOKEN_KEY] = token or ""
     app[DOCUMENT_KEY] = document
+    app[IDLE_READ_KEY] = idle_read_timeout_s
     app.on_startup.append(_open_upstream)
     app.on_cleanup.append(_close_upstream)
     app.router.add_get("/health", health)
@@ -75,8 +92,19 @@ def create_app(node: NodeService, document: dict[str, Any], token: str | None) -
     return app
 
 
+def create_runner(app: web.Application) -> web.AppRunner:
+    """Wrap ``app`` in the runner the node service listens through.
+
+    ``handler_cancellation`` makes a caller that hangs up cancel its handler, and so its relay,
+    which closes the engine request. Without it the engine keeps the slot until the first token.
+    """
+    return web.AppRunner(app, handler_cancellation=True)
+
+
 async def _open_upstream(app: web.Application) -> None:
     # auto_decompress=False keeps engine bodies and their Content-Encoding header in agreement.
+    # No read timeout here: the wait for the first bytes covers prompt evaluation, which can run
+    # for minutes. _copy_body bounds the silence after them instead.
     app[UPSTREAM_KEY] = aiohttp.ClientSession(
         auto_decompress=False,
         timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
@@ -189,32 +217,79 @@ async def release(request: web.Request) -> web.Response:
     return web.json_response(node.status(), status=code)
 
 
+@dataclass(eq=False)
+class _Relay:
+    """What one relay has done so far, read by its handler after the relay task ends."""
+
+    link: SlotLink | None = None
+    reply: web.StreamResponse | None = None
+
+
 async def passthrough(request: web.Request) -> web.StreamResponse:
     if (denied := _denied(request)) is not None:
         return denied
     node = _node(request)
-    is_lab_chat = request.method == "POST" and request.path == CHAT_PATH
-    is_count_tokens = request.method == "POST" and request.path == COUNT_TOKENS_PATH
+    is_lab_chat = _is_post_to(request, CHAT_PATH)
     try:
         port = node.begin_request(is_lab_chat)
     except NodeError as exc:
         return _node_error(exc)
-    generation = node.generation
-    link: SlotLink | None = None
+    relay = _Relay()
+    # begin_request, create_task and hold_relay run with no await between them, so every lab
+    # chat the node counts is one it can cut.
+    task = asyncio.create_task(_relay(request, node, port, node.generation, relay))
+    if is_lab_chat:
+        node.hold_relay(task)
     try:
-        payload = await request.read()
-        if is_lab_chat:
-            payload, link = await _pin_to_free_slot(node, payload)
-        elif is_count_tokens:
-            payload = _rewrite_model_alias(node, payload)
-        if node.generation != generation:
-            return web.json_response(
-                error_body("engine_unavailable", "the engine changed while the request was read"),
-                status=503,
-            )
-        return await _forward(request, port, payload)
+        return await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
+        return _cut_reply(request, relay)
     finally:
-        node.end_request(is_lab_chat, link)
+        node.end_request(is_lab_chat, relay.link)
+
+
+async def _relay(
+    request: web.Request, node: NodeService, port: int, generation: int, relay: _Relay
+) -> web.StreamResponse:
+    payload = await request.read()
+    if _is_post_to(request, CHAT_PATH):
+        payload, relay.link = await _pin_to_free_slot(node, payload)
+    elif _is_post_to(request, COUNT_TOKENS_PATH):
+        payload = _rewrite_model_alias(node, payload)
+    if node.generation != generation:
+        return web.json_response(
+            error_body("engine_unavailable", "the engine changed while the request was read"),
+            status=503,
+        )
+    return await _forward(request, port, payload, relay)
+
+
+def _is_post_to(request: web.Request, path: str) -> bool:
+    return request.method == "POST" and request.path == path
+
+
+def _cut_reply(request: web.Request, relay: _Relay) -> web.StreamResponse:
+    """Answer a lab chat the node cut: 503 before the reply started, else end the reply early."""
+    if relay.reply is None or not relay.reply.prepared:
+        return web.json_response(
+            error_body("engine_unavailable", "the node stopped this request to change its engine"),
+            status=503,
+        )
+    _drop_caller(request)
+    return relay.reply
+
+
+def _drop_caller(request: web.Request) -> None:
+    """Close the caller's connection mid-reply, so it reads the reply as incomplete.
+
+    aiohttp's own end of the reply then fails on the closed transport and counts it as a
+    premature disconnect, rather than sending the final chunk of a complete-looking reply.
+    """
+    if request.transport is not None:
+        request.transport.close()
 
 
 def _rewrite_model_alias(node: NodeService, payload: bytes) -> bytes:
@@ -258,7 +333,9 @@ async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, S
     return json.dumps(body).encode(), link
 
 
-async def _forward(request: web.Request, port: int, payload: bytes) -> web.StreamResponse:
+async def _forward(
+    request: web.Request, port: int, payload: bytes, relay: _Relay
+) -> web.StreamResponse:
     session: aiohttp.ClientSession = request.app[UPSTREAM_KEY]
     headers = {
         k: v
@@ -274,12 +351,43 @@ async def _forward(request: web.Request, port: int, payload: bytes) -> web.Strea
     except aiohttp.ClientError as exc:
         return web.json_response(error_body("engine_unreachable", str(exc)), status=502)
     async with upstream:
-        reply = web.StreamResponse(status=upstream.status, reason=upstream.reason)
-        for key, value in upstream.headers.items():
-            if key.lower() not in HOP_BY_HOP:
-                reply.headers[key] = value
-        await reply.prepare(request)
-        async for chunk in upstream.content.iter_any():
-            await reply.write(chunk)
+        try:
+            reply = web.StreamResponse(status=upstream.status, reason=upstream.reason)
+            for key, value in upstream.headers.items():
+                if key.lower() not in HOP_BY_HOP:
+                    reply.headers[key] = value
+            relay.reply = reply
+            await reply.prepare(request)
+            idle_s = request.app[IDLE_READ_KEY]
+            finished = await _copy_body(upstream, reply, idle_s)
+        except BaseException:
+            # Close the engine connection now rather than leave it to the pool's handling of an
+            # unread body: the closed connection is what stops the engine's work on it.
+            upstream.close()
+            raise
+        if not finished:
+            LOG.warning("engine sent nothing for %gs mid-reply on %s; ending it", idle_s, url)
+            upstream.close()
+            _drop_caller(request)
+            return reply
         await reply.write_eof()
         return reply
+
+
+async def _copy_body(
+    upstream: aiohttp.ClientResponse, reply: web.StreamResponse, idle_s: float
+) -> bool:
+    """Copy the engine's body to the caller. Return False when the engine went silent.
+
+    The first bytes may take as long as prompt evaluation does, so only the gaps after them are
+    bounded by ``idle_s``.
+    """
+    chunk = await upstream.content.readany()
+    while chunk:
+        await reply.write(chunk)
+        try:
+            async with asyncio.timeout(idle_s):
+                chunk = await upstream.content.readany()
+        except TimeoutError:
+            return False
+    return True
