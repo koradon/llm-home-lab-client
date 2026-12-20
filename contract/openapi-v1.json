@@ -188,6 +188,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
           }
         }
       }
@@ -253,6 +256,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
           }
         }
       }
@@ -308,6 +314,9 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
           }
         }
       }
@@ -363,7 +372,7 @@
         ],
         "operationId": "passthroughChatCompletions",
         "summary": "Chat completions (passthrough)",
-        "description": "Forwarded unchanged to the active inference engine. A lab chat request may include id_slot, which the node sets to pin the request to a free slot; every other field is forwarded unchanged. The request and response bodies are not defined by this contract. A client-supplied id_slot is removed, and a lab chat forwarded with no free slot is not pinned: it is counted as foreign while it runs. A task first seen on a pinned slot before the lab task is recorded can be counted as lab until that slot's task changes.",
+        "description": "Forwarded unchanged to the active inference engine, except that when the engine is a llama-server router, a request that does not name the active model gets the query parameter autoload=false in place of any value the caller set, so it cannot make the router load a model. A lab chat request may include id_slot, which the node sets to pin the request to a free slot; every other field is forwarded unchanged. The request and response bodies are not defined by this contract. A client-supplied id_slot is removed, and a lab chat forwarded with no free slot, or whose engine does not list its slots within 200 ms, is not pinned: it is counted as foreign while it runs. A task first seen on a pinned slot before the lab task is recorded can be counted as lab until that slot's task changes.",
         "requestBody": {
           "required": true,
           "content": {
@@ -418,7 +427,7 @@
         ],
         "operationId": "passthroughProps",
         "summary": "Engine properties (passthrough)",
-        "description": "Forwarded unchanged to the active inference engine.",
+        "description": "Forwarded unchanged to the active inference engine, except that when the engine is a llama-server router, a request that does not name the active model gets the query parameter autoload=false in place of any value the caller set, so it cannot make the router load a model.",
         "responses": {
           "200": {
             "description": "The engine's response, forwarded unchanged.",
@@ -463,7 +472,7 @@
         ],
         "operationId": "passthroughModels",
         "summary": "Engine models (passthrough)",
-        "description": "Forwarded unchanged to the active inference engine.",
+        "description": "Forwarded unchanged to the active inference engine, except that when the engine is a llama-server router, a request that does not name the active model gets the query parameter autoload=false in place of any value the caller set, so it cannot make the router load a model.",
         "responses": {
           "200": {
             "description": "The engine's response, forwarded unchanged.",
@@ -508,7 +517,7 @@
         ],
         "operationId": "passthroughSlots",
         "summary": "Engine slots (passthrough)",
-        "description": "Forwarded unchanged to the active inference engine.",
+        "description": "Forwarded unchanged to the active inference engine, except that when the engine is a llama-server router, a request that does not name the active model gets the query parameter autoload=false in place of any value the caller set, so it cannot make the router load a model.",
         "responses": {
           "200": {
             "description": "The engine's response, forwarded unchanged.",
@@ -553,7 +562,7 @@
         ],
         "operationId": "passthroughTokenize",
         "summary": "Tokenize (passthrough)",
-        "description": "Forwarded unchanged to the active inference engine.",
+        "description": "Forwarded unchanged to the active inference engine, except that when the engine is a llama-server router, a request that does not name the active model gets the query parameter autoload=false in place of any value the caller set, so it cannot make the router load a model.",
         "requestBody": {
           "required": true,
           "content": {
@@ -608,7 +617,7 @@
         ],
         "operationId": "passthroughApplyTemplate",
         "summary": "Apply chat template (passthrough)",
-        "description": "Forwarded unchanged to the active inference engine.",
+        "description": "Forwarded unchanged to the active inference engine, except that when the engine is a llama-server router, a request that does not name the active model gets the query parameter autoload=false in place of any value the caller set, so it cannot make the router load a model.",
         "requestBody": {
           "required": true,
           "content": {
@@ -668,6 +677,16 @@
     "responses": {
       "InvalidBearer": {
         "description": "Missing or invalid Bearer token.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BodyTooLarge": {
+        "description": "The request body is larger than 16384 bytes, the most the node reads for a node operation. The node's state does not change.",
         "content": {
           "application/json": {
             "schema": {
@@ -1034,7 +1053,8 @@
           },
           "holder": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 256
           },
           "ttl_s": {
             "type": "integer",
@@ -1065,7 +1085,8 @@
         "properties": {
           "holder": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 256
           },
           "ttl_s": {
             "type": "integer",
@@ -1090,7 +1111,8 @@
         "properties": {
           "holder": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 256
           },
           "force": {
             "type": "boolean",

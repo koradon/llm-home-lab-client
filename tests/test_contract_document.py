@@ -111,9 +111,9 @@ def test_node_operations_are_not_tagged_passthrough(document: dict[str, Any]) ->
 @pytest.mark.parametrize(
     ("method", "path", "statuses"),
     [
-        ("post", "/v1/node/switch", {"202", "200", "400", "404", "409", "412"}),
-        ("post", "/v1/node/vacate", {"200", "202", "400", "403", "409"}),
-        ("post", "/v1/node/release", {"202", "204", "400", "403"}),
+        ("post", "/v1/node/switch", {"202", "200", "400", "404", "409", "412", "413"}),
+        ("post", "/v1/node/vacate", {"200", "202", "400", "403", "409", "413"}),
+        ("post", "/v1/node/release", {"202", "204", "400", "403", "413"}),
     ],
 )
 def test_node_moves_declare_their_statuses(
@@ -186,3 +186,17 @@ def test_policy_timings_share_the_maximum_of_the_request_field_they_fill(
     }
 
     assert disagreeing == {}
+
+
+def test_switch_vacate_and_release_bound_the_holder_alike(document: dict[str, Any]) -> None:
+    # A holder that took the node on a switch has to be accepted again when it vacates or
+    # releases, so the three request bodies keep one length range.
+    schemas = document["components"]["schemas"]
+    ranges = {
+        name: (holder.get("minLength"), holder.get("maxLength"))
+        for name in ("SwitchRequest", "VacateRequest", "ReleaseRequest")
+        for holder in [schemas[name]["properties"]["holder"]]
+    }
+
+    assert len(set(ranges.values())) == 1
+    assert None not in ranges["SwitchRequest"]

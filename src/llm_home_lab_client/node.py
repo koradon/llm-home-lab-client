@@ -43,6 +43,10 @@ from llm_home_lab_client.telemetry import HostTelemetry
 
 LOG = logging.getLogger(__name__)
 LOCAL_BASE = "http://127.0.0.1:{port}"
+# The longest a lab chat waits for the slot list it is pinned from. An engine busy with a batch
+# answers GET /slots only once the batch ends, which can take seconds; past this the chat goes
+# out unpinned instead of waiting.
+SLOT_READ_TIMEOUT_S = 0.2
 ChangeCallback = Callable[[str], Coroutine[Any, Any, None]]
 
 
@@ -162,6 +166,7 @@ class NodeService:
         self._engine: str | None = None
         self._model: str | None = None
         self._catalog = Catalog(engines={})
+        self._catalog_lock = asyncio.Lock()
         self._revision = self._catalog.revision()
         self._holder: str | None = None
         self._holder_expires: datetime | None = None
@@ -226,13 +231,16 @@ class NodeService:
     # ----- startup and catalog ---------------------------------------------------------
 
     async def refresh_catalog(self, *, announce_change: bool) -> None:
-        catalog = await build_catalog(
-            self._config, self._session, (self._engine, self._model), self._trained_reader
-        )
-        revision = catalog.revision()
-        changed = revision != self._revision
-        self._catalog = catalog
-        self._revision = revision
+        # The scan reads files in a worker thread, so two refreshes can overlap. The lock keeps
+        # them in call order, so an older scan never replaces the catalog a newer one stored.
+        async with self._catalog_lock:
+            catalog = await build_catalog(
+                self._config, self._session, (self._engine, self._model), self._trained_reader
+            )
+            revision = catalog.revision()
+            changed = revision != self._revision
+            self._catalog = catalog
+            self._revision = revision
         if changed and announce_change and self._on_catalog_change is not None:
             self._spawn(self._on_catalog_change(revision))
 
@@ -358,7 +366,9 @@ class NodeService:
         """Clear a holder whose TTL has passed and return the node to the default model."""
         if self._holder_expires is None or self._now() < self._holder_expires:
             return
-        LOG.info("holder %s expired; returning to the default model", self._holder)
+        # %r: the holder is the caller's own string, and quoting it keeps any line break in it
+        # from starting a line of its own in the log.
+        LOG.info("holder %r expired; returning to the default model", self._holder)
         self._holder_expires = None
         if self._state == "ready" and self._serving(*self._default_pair()):
             self._clear_holder()
@@ -371,6 +381,17 @@ class NodeService:
     @property
     def generation(self) -> int:
         return self._generation
+
+    def routes_by_model(self) -> bool:
+        """Whether the serving engine is a llama-server router, which picks a model per request."""
+        engine = self._engine
+        return engine is not None and is_router_engine(self._config.managed_engine(engine))
+
+    def is_active_model(self, requested: str) -> bool:
+        """Whether ``requested`` names the active model, by its ID or one of its aliases."""
+        return self._model is not None and (
+            requested == self._model or self.resolve_active_model(requested) is not None
+        )
 
     def resolve_active_model(self, requested: str) -> str | None:
         """Map an alias of the currently active model to its canonical served model ID."""
@@ -406,15 +427,18 @@ class NodeService:
         relay.add_done_callback(self._relays.discard)
 
     async def link_slot(self) -> SlotLink | None:
-        """Pick a free slot from the engine's latest slot list and link one lab chat to it.
+        """Pick a free slot from the engine's slot list and link one lab chat to it.
 
-        Returns None when no slot can be read or none is free. The request then goes unpinned.
+        Returns None when the list does not arrive within ``SLOT_READ_TIMEOUT_S`` or no slot is
+        free. The request then goes unpinned.
         """
         engine = self._engine
         if engine is None or not self._child_running():
             return None
         generation = self._generation
-        slots = await fetch_json(self._session, self._slots_url(engine))
+        slots = await fetch_json(
+            self._session, self._slots_url(engine), timeout_s=SLOT_READ_TIMEOUT_S
+        )
         if generation != self._generation or not self._child_running():
             return None
         if not isinstance(slots, list):

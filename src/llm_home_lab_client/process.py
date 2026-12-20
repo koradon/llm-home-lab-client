@@ -162,10 +162,12 @@ async def probe_status(session: aiohttp.ClientSession, url: str) -> int | None:
         return None
 
 
-async def fetch_json(session: aiohttp.ClientSession, url: str) -> Any | None:
-    """Return the decoded JSON body of a 200 GET, or None on any other outcome."""
+async def fetch_json(
+    session: aiohttp.ClientSession, url: str, *, timeout_s: float = PROBE_TIMEOUT_S
+) -> Any | None:
+    """Return the decoded JSON body of a 200 GET answered within ``timeout_s``, else None."""
     try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S)) as resp:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
             if resp.status != 200:
                 return None
             return json.loads(await resp.text())

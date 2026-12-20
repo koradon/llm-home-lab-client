@@ -4,10 +4,12 @@ It is a stdlib HTTP server with the endpoint shapes the node reads. It never loa
 Slot state is in memory: lab chats mark the slot named by ``id_slot`` while they work, and
 ``POST /control/processing`` lets a test put a foreign request on chosen slots.
 
-``--chat-queue`` stands in for prompt evaluation: nothing is sent while it runs. ``--chat-stall``
-pauses a chat reply after its first half. During both the fake watches the connection, and with
-``--chat-log`` it writes one line per chat event: ``received``, ``answered``, and
-``closed-before-first-token`` or ``closed-mid-body`` when the caller closed the connection.
+``--slots-delay`` stands in for an engine busy with a batch, which answers ``GET /slots`` only
+once the batch ends. ``--chat-queue`` stands in for prompt evaluation: nothing is sent while it
+runs. ``--chat-stall`` pauses a chat reply after its first half. During both the fake watches
+the connection, and with ``--chat-log`` it writes one line per chat event: ``received``,
+``answered``, and ``closed-before-first-token`` or ``closed-mid-body`` when the caller closed
+the connection.
 
 ``--env-names-file`` writes the names of the variables in the fake's environment, one per line,
 before it serves.
@@ -76,6 +78,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--model", default="")
     parser.add_argument("--slots", type=int, default=4)
     parser.add_argument("--busy", type=int, default=0)
+    parser.add_argument("--slots-delay", type=float, default=0.0)
     parser.add_argument("--ready-path", default="/health")
     parser.add_argument("--ready-after", type=float, default=0.0)
     parser.add_argument("--slow-model", default=None)
@@ -240,6 +243,7 @@ def _make_handler(
                         400, {"error": {"message": "model name is missing from the request"}}
                     )
                     return
+                time.sleep(args.slots_delay)
                 with slots.lock:
                     processing = slots.lab | slots.foreign | set(range(args.busy))
                     tasks = dict(slots.task_ids)
