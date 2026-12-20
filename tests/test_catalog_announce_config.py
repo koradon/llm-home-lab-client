@@ -22,7 +22,7 @@ from llm_home_lab_client.catalog import (
     scan_llama_cpp,
     scan_splash,
 )
-from llm_home_lab_client.config import EngineConfig, Paths, load_config
+from llm_home_lab_client.config import EngineConfig, NodeConfig, Paths, load_config
 from llm_home_lab_client.contract import load_contract, validate_request_body
 from tests.support import (
     DEFAULT_MODEL,
@@ -209,6 +209,36 @@ def test_repository_node_toml_loads_with_generic_hosts_and_managed_default() -> 
     assert config.listen_port == 8081
     assert config.gateway_url == "http://gateway.example:8080"
     assert config.token_env == "LLM_HOME_LAB_TOKEN"
+
+
+def _config_with_brew_line(tmp_path: Path, line: str) -> NodeConfig:
+    text = REPO_NODE_TOML.read_text(encoding="utf-8")
+    path = tmp_path / "node.toml"
+    path.write_text(text.replace("brew_upgrade = []", line), encoding="utf-8")
+    return load_config(path)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ('brew_upgrade = ["llama.cpp", "homebrew/core/ggml"]', ("llama.cpp", "homebrew/core/ggml")),
+        ("", ()),
+    ],
+)
+def test_brew_upgrade_is_read_from_the_node_section(
+    tmp_path: Path, line: str, expected: tuple[str, ...]
+) -> None:
+    config = _config_with_brew_line(tmp_path, line)
+
+    assert config.brew_upgrade == expected
+
+
+@pytest.mark.parametrize("value", ['"ggml"', '["--greedy"]', '[""]', "[42]", '["llama.cpp ggml"]'])
+def test_a_brew_upgrade_that_is_not_a_list_of_formula_names_is_refused(
+    tmp_path: Path, value: str
+) -> None:
+    with pytest.raises(ValueError, match="brew_upgrade"):
+        _config_with_brew_line(tmp_path, f"brew_upgrade = {value}")
 
 
 def test_observed_engine_cannot_be_the_default(tmp_path: Path) -> None:

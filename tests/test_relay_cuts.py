@@ -10,7 +10,7 @@ silent, without cutting a long prompt evaluation.
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,7 @@ from llm_home_lab_client import __main__ as supervisor
 from llm_home_lab_client.config import DEFAULT_IDLE_READ_TIMEOUT_S, NodeConfig, load_config
 from llm_home_lab_client.contract import load_contract, validate_response_body
 from llm_home_lab_client.node import NodeService
+from llm_home_lab_client.process import CommandRunner
 from llm_home_lab_client.proxy import create_app
 from tests.support import (
     DEFAULT_MODEL,
@@ -211,10 +212,10 @@ async def _service(
 ) -> AsyncIterator[tuple[str, aiohttp.ClientSession]]:
     """Run the node service as its command does, with the brew step skipped, until ready."""
 
-    async def no_brew(timeout_s: float) -> str:
+    async def no_brew(formulae: Sequence[str], timeout_s: float, *, runner: CommandRunner) -> str:
         return "ok"
 
-    monkeypatch.setattr(supervisor, "run_brew_update", no_brew)
+    monkeypatch.setattr(supervisor, "run_brew_upgrade", no_brew)
     base = f"http://127.0.0.1:{config.listen_port}"
     task = asyncio.create_task(supervisor.run(config, TOKEN))
     try:

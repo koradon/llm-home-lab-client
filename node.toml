@@ -9,6 +9,9 @@ contract_version = "1"
 node_id = "node-a"
 base_url = "http://node-a.example:8081"
 token_env = "LLM_HOME_LAB_TOKEN"
+# At start the node runs `brew update`, then `brew upgrade --formula` on the formulae listed here,
+# such as ["llama.cpp"], within brew_timeout_s seconds. Empty or unset: no brew runs at all.
+brew_upgrade = []
 brew_timeout_s = 900
 
 # On a non-loopback listen_host, such as 0.0.0.0, the node refuses to start unless the variable

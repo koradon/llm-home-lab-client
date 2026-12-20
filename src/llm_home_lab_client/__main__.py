@@ -1,8 +1,9 @@
-"""Run the node service: brew update, proxy on 0.0.0.0:8081, boot, announce, watchdog, telemetry.
+"""Run the node service: brew upgrade, proxy on 0.0.0.0:8081, boot, announce, watchdog, telemetry.
 
 The proxy starts before the default engine finishes warming, so ``/health`` and
-``/v1/node/status`` answer during a boot. The brew update is bounded; the default engine starts
-only after it finishes, fails, or times out.
+``/v1/node/status`` answer during a boot. The brew upgrade runs only for the formulae
+``node.brew_upgrade`` names and is bounded; the default engine starts only after it finishes,
+fails, or times out. Every child process gets the node's environment without the token variable.
 """
 
 from __future__ import annotations
@@ -13,18 +14,23 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 
 from llm_home_lab_client.announce import announce_with_retry, build_payload
-from llm_home_lab_client.brew import run_brew_update
+from llm_home_lab_client.brew import run_brew_upgrade
 from llm_home_lab_client.config import NodeConfig, load_config
 from llm_home_lab_client.contract import load_contract
 from llm_home_lab_client.node import NodeService
-from llm_home_lab_client.process import run_command
+from llm_home_lab_client.process import (
+    CommandResult,
+    CommandRunner,
+    child_environment,
+    run_command,
+)
 from llm_home_lab_client.proxy import create_app, create_runner
 from llm_home_lab_client.telemetry import HostTelemetry, read_hardware
 
@@ -85,11 +91,12 @@ async def _announce(
         LOG.error("announce %s never reached the gateway", reason)
 
 
-async def _brew_then_boot(node: NodeService, timeout_s: float) -> None:
+async def _brew_then_boot(node: NodeService, config: NodeConfig, runner: CommandRunner) -> None:
     try:
-        LOG.info("brew update: %s", await run_brew_update(timeout_s))
+        outcome = await run_brew_upgrade(config.brew_upgrade, config.brew_timeout_s, runner=runner)
+        LOG.info("brew upgrade: %s", outcome)
     except Exception:
-        LOG.exception("brew update failed; booting the default engine anyway")
+        LOG.exception("brew upgrade failed; booting the default engine anyway")
     await node.boot()
 
 
@@ -99,6 +106,9 @@ async def run(config: NodeConfig, token: str | None) -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
+
+    async def run_without_token(argv: Sequence[str], timeout_s: float) -> CommandResult:
+        return await run_command(argv, timeout_s, env=child_environment(config.token_env))
 
     async with aiohttp.ClientSession() as session:
 
@@ -111,8 +121,8 @@ async def run(config: NodeConfig, token: str | None) -> None:
         node = NodeService(
             config,
             session=session,
-            telemetry=HostTelemetry(run_command),
-            hardware=await read_hardware(run_command),
+            telemetry=HostTelemetry(run_without_token),
+            hardware=await read_hardware(run_without_token),
             on_catalog_change=announce_change,
         )
         app = create_app(
@@ -125,7 +135,7 @@ async def run(config: NodeConfig, token: str | None) -> None:
             await web.TCPSite(runner, config.listen_host, config.listen_port).start()
             LOG.info("node proxy listening on %s:%s", config.listen_host, config.listen_port)
             await node.refresh_catalog(announce_change=False)
-            background.append(asyncio.create_task(_brew_then_boot(node, config.brew_timeout_s)))
+            background.append(asyncio.create_task(_brew_then_boot(node, config, run_without_token)))
             background.append(
                 asyncio.create_task(
                     _announce(session, config, token, node.catalog_revision, "startup")

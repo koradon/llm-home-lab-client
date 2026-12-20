@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import re
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,6 +22,7 @@ LOG = logging.getLogger(__name__)
 MANAGED_KIND = "managed"
 LOOPBACK_NAME = "localhost"
 DEFAULT_IDLE_READ_TIMEOUT_S = 300.0
+BREW_FORMULA = re.compile(r"[A-Za-z0-9][A-Za-z0-9@+._/-]*")
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ class NodeConfig:
     paths: Paths
     allow_unauthenticated: bool = False
     idle_read_timeout_s: float = DEFAULT_IDLE_READ_TIMEOUT_S
+    brew_upgrade: tuple[str, ...] = ()
 
     @property
     def listens_on_loopback(self) -> bool:
@@ -156,6 +159,18 @@ def _idle_read_timeout(proxy: dict[str, Any]) -> float:
     return float(value)
 
 
+def _brew_upgrade(node: dict[str, Any]) -> tuple[str, ...]:
+    value = node.get("brew_upgrade", [])
+    # A bare string would otherwise be read as one formula per character.
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        raise ValueError(f"node.brew_upgrade must be a list of formula names, not {value!r}")
+    for name in value:
+        # brew would read a name starting with "-" as an option.
+        if not BREW_FORMULA.fullmatch(name):
+            raise ValueError(f"node.brew_upgrade has an invalid formula name: {name!r}")
+    return tuple(value)
+
+
 def load_config(path: Path) -> NodeConfig:
     """Parse node.toml at ``path``, check the policy names a managed engine, bound its timings."""
     with path.open("rb") as handle:
@@ -189,4 +204,5 @@ def load_config(path: Path) -> NodeConfig:
         ),
         allow_unauthenticated=_allow_unauthenticated(proxy),
         idle_read_timeout_s=_idle_read_timeout(proxy),
+        brew_upgrade=_brew_upgrade(node),
     )

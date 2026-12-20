@@ -8,6 +8,9 @@ Slot state is in memory: lab chats mark the slot named by ``id_slot`` while they
 pauses a chat reply after its first half. During both the fake watches the connection, and with
 ``--chat-log`` it writes one line per chat event: ``received``, ``answered``, and
 ``closed-before-first-token`` or ``closed-mid-body`` when the caller closed the connection.
+
+``--env-names-file`` writes the names of the variables in the fake's environment, one per line,
+before it serves.
 """
 
 from __future__ import annotations
@@ -91,6 +94,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--fail-load-model", default=None)
     parser.add_argument("--load-delay", type=float, default=0.0)
     parser.add_argument("--load-log", default=None)
+    parser.add_argument("--env-names-file", default=None)
     return parser.parse_args(argv)
 
 
@@ -300,6 +304,9 @@ def _make_handler(
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse(argv)
+    if args.env_names_file is not None:
+        with open(args.env_names_file, "w", encoding="utf-8") as handle:
+            handle.write("".join(f"{name}\n" for name in sorted(os.environ)))
     if args.ignore_term:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if args.grandchild_pid_file is not None and args.grandchild_serves:

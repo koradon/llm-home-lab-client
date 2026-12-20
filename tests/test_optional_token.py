@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import logging
 import socket
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from llm_home_lab_client.__main__ import check_auth, read_token
 from llm_home_lab_client.announce import build_payload, send_announce
 from llm_home_lab_client.config import load_config
 from llm_home_lab_client.contract import load_contract
+from llm_home_lab_client.process import CommandRunner
 from llm_home_lab_client.proxy import create_app
 from tests.support import free_port, make_config, running_node
 
@@ -182,10 +184,12 @@ def test_the_node_starts_when_the_token_rule_lets_it(
         allow_unauthenticated=allow_unauthenticated,
     )
 
-    async def instant_brew(timeout_s: float) -> str:
+    async def instant_brew(
+        formulae: Sequence[str], timeout_s: float, *, runner: CommandRunner
+    ) -> str:
         return "ok"
 
-    monkeypatch.setattr(supervisor, "run_brew_update", instant_brew)
+    monkeypatch.setattr(supervisor, "run_brew_upgrade", instant_brew)
 
     async def scenario() -> int:
         task = asyncio.create_task(supervisor.run(config, token))
