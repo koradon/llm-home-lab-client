@@ -14,10 +14,14 @@ brew_timeout_s = 900
 # On a non-loopback listen_host, such as 0.0.0.0, the node refuses to start unless the variable
 # named by node.token_env holds a token or allow_unauthenticated is true. On 127.0.0.1, ::1 or
 # localhost it starts without a token. Running without a token logs a WARNING at start.
+# idle_read_timeout_s ends a forwarded reply when the engine sends nothing for that many seconds
+# after the reply's first bytes. The wait for the first bytes, prompt evaluation included, has no
+# limit. Any positive number of seconds; 300 when unset.
 [proxy]
 listen_host = "0.0.0.0"
 listen_port = 8081
 allow_unauthenticated = false
+idle_read_timeout_s = 300
 
 [gateway]
 url = "http://gateway.example:8080"

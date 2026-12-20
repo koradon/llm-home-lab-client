@@ -114,7 +114,7 @@
         ],
         "operationId": "switchNode",
         "summary": "Switch the active engine and model",
-        "description": "Requests a switch to the given engine and model on behalf of a holder. A request from the current holder while the same engine and model are active renews the holder TTL and answers 200. Otherwise the switch is accepted and answers 202. The holder of a vacant node may switch it, which starts the requested engine and model. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation, so any caller with that token may act as any holder.",
+        "description": "Requests a switch to the given engine and model on behalf of a holder. A request from the current holder while the same engine and model are active renews the holder TTL and answers 200. Otherwise the switch is accepted and answers 202. The holder of a vacant node may switch it, which starts the requested engine and model. A drain timeout abandons the switch: lab chat requests still in flight at the drain deadline are stopped, the node keeps or returns to the default engine and model, and the holder is cleared. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation, so any caller with that token may act as any holder.",
         "requestBody": {
           "required": true,
           "content": {
@@ -199,7 +199,7 @@
         ],
         "operationId": "vacateNode",
         "summary": "Stop the engine and hold the node with no engine running",
-        "description": "Requests that the node stop its engine on behalf of a holder, so the machine's memory is free for other work while the holder keeps it. The node drains slot-occupying requests, stops the engine and its whole process group, and then reports state vacant with no active engine or model. Passthrough operations answer 503 while no engine runs. The holder TTL starts once the node is vacant. A request from the current holder while the node is vacant renews the holder TTL and answers 200. Otherwise the vacate is accepted and answers 202. The holder of a switched model may vacate without releasing first, and the holder of a vacant node may switch it to a model. A release by the holder, a forced release, or the passing of holder_expires_at starts the default engine and model again. A drain timeout abandons the vacate: the node keeps or returns to the default engine and model, and the holder is cleared. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation. The holder is kept in memory only: a restarted node program boots the default engine and model.",
+        "description": "Requests that the node stop its engine on behalf of a holder, so the machine's memory is free for other work while the holder keeps it. The node drains slot-occupying requests, stops the engine and its whole process group, and then reports state vacant with no active engine or model. Passthrough operations answer 503 while no engine runs. The holder TTL starts once the node is vacant. A request from the current holder while the node is vacant renews the holder TTL and answers 200. Otherwise the vacate is accepted and answers 202. The holder of a switched model may vacate without releasing first, and the holder of a vacant node may switch it to a model. A release by the holder, a forced release, or the passing of holder_expires_at starts the default engine and model again. A drain timeout abandons the vacate: lab chat requests still in flight at the drain deadline are stopped, the node keeps or returns to the default engine and model, and the holder is cleared. The holder is a self-declared string, and this operation uses the same shared bearer token as every node operation. The holder is kept in memory only: a restarted node program boots the default engine and model.",
         "requestBody": {
           "required": true,
           "content": {
@@ -264,7 +264,7 @@
         ],
         "operationId": "releaseNode",
         "summary": "Release the holder",
-        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, which means the release started a revert of a held node. Releasing a vacant node starts the default engine and model and answers 202. Answers 204 when there is no holder to release, including after the holder has lapsed and the node has reverted, and when the node was released immediately. Answers 403 when the holder does not match and force is not set. Any caller with the valid shared bearer token may set force, and the shared secret can force-release a node held by any holder. A missing or invalid bearer token gets 403 on every node operation, and a holder mismatch with force not set also gets 403. When holder_expires_at passes, the node reverts to the default model and clears the holder without a release call.",
+        "description": "Releases the node held by the given holder. Answers 202 when a drain or unload has started, which means the release started a revert of a held node. Releasing a vacant node starts the default engine and model and answers 202. Answers 204 when there is no holder to release, including after the holder has lapsed and the node has reverted, and when the node was released immediately. Answers 403 when the holder does not match and force is not set. Any caller with the valid shared bearer token may set force, and the shared secret can force-release a node held by any holder. A forced release does not wait for lab chat requests in flight, during a drain included: the node stops them and returns to the default engine and model. A missing or invalid bearer token gets 403 on every node operation, and a holder mismatch with force not set also gets 403. When holder_expires_at passes, the node reverts to the default model and clears the holder without a release call.",
         "requestBody": {
           "required": true,
           "content": {
@@ -376,7 +376,7 @@
         },
         "responses": {
           "200": {
-            "description": "The engine's response, forwarded unchanged.",
+            "description": "The engine's response, forwarded unchanged. A reply the node stops after it started ends early and is incomplete: at a drain deadline, on a forced release, or when the engine sends nothing for the node's idle read timeout after the reply's first bytes.",
             "content": {
               "application/json": {
                 "schema": {
@@ -399,7 +399,7 @@
             }
           },
           "503": {
-            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress.",
+            "description": "The engine is unavailable: no engine is ready, for example while a switch is in progress, or the node stopped this request at a drain deadline or on a forced release before the engine's reply started.",
             "content": {
               "application/json": {
                 "schema": {
