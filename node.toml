@@ -11,9 +11,13 @@ base_url = "http://node-a.example:8081"
 token_env = "LLM_HOME_LAB_TOKEN"
 brew_timeout_s = 900
 
+# On a non-loopback listen_host, such as 0.0.0.0, the node refuses to start unless the variable
+# named by node.token_env holds a token or allow_unauthenticated is true. On 127.0.0.1, ::1 or
+# localhost it starts without a token. Running without a token logs a WARNING at start.
 [proxy]
 listen_host = "0.0.0.0"
 listen_port = 8081
+allow_unauthenticated = false
 
 [gateway]
 url = "http://gateway.example:8080"

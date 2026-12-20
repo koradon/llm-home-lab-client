@@ -1,8 +1,10 @@
 """The node's HTTP surface: liveness, node operations, and the engine passthrough.
 
-Every operation except ``/health`` needs the shared bearer token. Request bodies for node
-operations are checked against the contract before they reach the node. Passthrough requests are
-forwarded to the active engine on 127.0.0.1 with ``Host`` rewritten to ``127.0.0.1``.
+Every operation except ``/health`` needs the shared bearer token. A node started without a
+token serves every operation openly; startup allows that only on a loopback listen address or
+with ``proxy.allow_unauthenticated``. Request bodies for node operations are checked against
+the contract before they reach the node. Passthrough requests are forwarded to the active
+engine on 127.0.0.1 with ``Host`` rewritten to ``127.0.0.1``.
 """
 
 from __future__ import annotations
@@ -91,6 +93,7 @@ def _node(request: web.Request) -> NodeService:
 
 def _denied(request: web.Request) -> web.Response | None:
     expected = request.app[TOKEN_KEY]
+    # Open only because startup's check_auth already refused a tokenless non-loopback node.
     if not expected:
         return None
     scheme, _, presented = request.headers.get("Authorization", "").partition(" ")

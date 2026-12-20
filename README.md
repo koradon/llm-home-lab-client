@@ -5,11 +5,21 @@ Node-side client for the llm-home-lab OpenAPI v1 contract.
 - `contract/openapi-v1.json` is the only contract source for `contract_version` `"1"`. The node program reads it and never writes it.
 - `src/llm_home_lab_client` loads the contract and runs the node service:
   - supervisor: starts the default llama.cpp engine, switches models through `POST /v1/node/switch`, stops the engine for a holder through `POST /v1/node/vacate`, and stops child engines by killing their process group;
-  - proxy on `0.0.0.0:8081`: public `/health`, and the node operations and engine passthrough behind one shared bearer token;
+  - proxy on `proxy.listen_host:proxy.listen_port` (`0.0.0.0:8081` in the example): public `/health`, and the node operations and engine passthrough behind one shared bearer token;
   - catalog and passive telemetry: scans `models.ini`, the GGUF cache, the Hugging Face cache, and splash's `/ready` and `/status`; reads memory pressure, swap, and slot counts without blocking requests;
   - announce client: `POST /v1/nodes/announce` to the gateway at start and on each catalog change;
   - a bounded `brew update && brew upgrade` at service start.
 - `node.toml` is a documentation example. Every host, path and command in it is a placeholder. The bearer token is not stored in it: `node.token_env` names the environment variable that holds it.
+
+## When the node needs a token
+
+The node refuses to start without a bearer token when `proxy.listen_host` is not a loopback address, such as `0.0.0.0` or a LAN address. It prints why and exits with status 1 before it listens on anything. Either:
+
+- put the token in the environment variable that `node.token_env` names;
+- listen on a loopback address (`127.0.0.1`, `::1` or `localhost`), where the node may start without a token; or
+- set `allow_unauthenticated = true` in `[proxy]` to accept requests without a token on any address.
+
+`allow_unauthenticated` defaults to `false` and takes only a TOML boolean. When the node runs without a token, every node operation and the engine passthrough are open to anyone who reaches the listen address, and the node logs a `WARNING` at start saying so. Without a token, it also announces itself to the gateway with no `Authorization` header.
 
 ## Lending a node with no engine running
 
