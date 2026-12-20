@@ -6,12 +6,13 @@ from typing import Any
 from unittest.mock import patch
 
 import aiohttp
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from llm_home_lab_client.contract import load_contract, validate_response_body
 from llm_home_lab_client.node import NodeService
-from llm_home_lab_client.proxy import create_app
+from llm_home_lab_client.proxy import NODE_MAX_BODY_BYTES, create_app
 from tests.support import (
     SECOND_MODEL,
     SLOW_MODEL,
@@ -24,7 +25,14 @@ from tests.support import (
 DOCUMENT = load_contract()
 TOKEN = "shared-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+JSON_AUTH = {**AUTH, "Content-Type": "application/json"}
 SLOW_EXTRA = ("--slow-model", SLOW_MODEL)
+HOLDER_MAX = DOCUMENT["components"]["schemas"]["SwitchRequest"]["properties"]["holder"]["maxLength"]
+NODE_MOVES: dict[str, dict[str, Any]] = {
+    "/v1/node/switch": {"engine": "llama-cpp", "model": SECOND_MODEL, "holder": "gw"},
+    "/v1/node/vacate": {"holder": "gw"},
+    "/v1/node/release": {"holder": "gw", "force": True},
+}
 
 
 async def _with_client(tmp_path: Path, scenario: Any) -> Any:
@@ -74,6 +82,18 @@ def test_status_with_the_bearer_matches_the_contract(tmp_path: Path) -> None:
 
     assert status == 200
     validate_response_body(DOCUMENT, "/v1/node/status", "get", "200", body)
+
+
+def test_an_engine_that_is_not_a_router_gets_the_query_as_sent(tmp_path: Path) -> None:
+    path = f"/props?model={SECOND_MODEL}&autoload=true"
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.get(path, headers=AUTH)
+        return (await resp.json())["path"]
+
+    forwarded = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert forwarded == path
 
 
 def test_passthrough_rewrites_host_and_does_not_forward_the_bearer(tmp_path: Path) -> None:
@@ -294,3 +314,99 @@ def test_status_and_count_tokens_passthrough_forward_without_slot_pinning(tmp_pa
     assert forwarded["model"] == "gemma-4-e4b"
     assert "id_slot" not in forwarded
     assert node_status["lab_in_flight"] == 0
+
+
+def _padded_to(body: dict[str, Any], size: int) -> bytes:
+    """JSON for ``body`` with trailing whitespace, which JSON allows, up to ``size`` bytes."""
+    raw = json.dumps(body).encode()
+    return raw + b" " * (size - len(raw))
+
+
+def test_a_switch_body_at_the_cap_is_read_and_one_byte_more_is_refused_with_413(
+    tmp_path: Path,
+) -> None:
+    body = NODE_MOVES["/v1/node/switch"]
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        over = await client.post(
+            "/v1/node/switch", data=_padded_to(body, NODE_MAX_BODY_BYTES + 1), headers=JSON_AUTH
+        )
+        over_body = await over.json()
+        state_after_refusal = node.status()
+        at_cap = await client.post(
+            "/v1/node/switch", data=_padded_to(body, NODE_MAX_BODY_BYTES), headers=JSON_AUTH
+        )
+        await settle(node)
+        return over.status, over_body, state_after_refusal, at_cap.status
+
+    over, over_body, refused_state, at_cap = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert over == 413
+    assert over_body["error"]["code"] == "body_too_large"
+    validate_response_body(DOCUMENT, "/v1/node/switch", "post", "413", over_body)
+    assert (refused_state["state"], refused_state["holder"]) == ("ready", None)
+    assert at_cap == 202
+
+
+@pytest.mark.parametrize("path", sorted(NODE_MOVES))
+def test_a_node_move_streamed_past_the_cap_is_refused_with_413(tmp_path: Path, path: str) -> None:
+    # A chunked upload declares no length, so the cap has to hold while the body is read.
+    async def chunks() -> Any:
+        yield json.dumps(NODE_MOVES[path]).encode()
+        for _ in range(NODE_MAX_BODY_BYTES // 1024 + 1):
+            yield b" " * 1024
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post(path, data=chunks(), headers=JSON_AUTH)
+        return resp.status, await resp.json(), node.status()
+
+    status, body, node_status = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 413
+    validate_response_body(DOCUMENT, path, "post", "413", body)
+    assert (node_status["state"], node_status["holder"]) == ("ready", None)
+
+
+def test_a_chat_body_far_past_the_node_operation_cap_is_still_forwarded(tmp_path: Path) -> None:
+    payload = {"messages": [{"role": "user", "content": "x" * (1024 * 1024)}]}
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post("/v1/chat/completions", json=payload, headers=AUTH)
+        return resp.status, await resp.json()
+
+    status, body = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 200
+    assert json.loads(body["body"])["messages"] == payload["messages"]
+
+
+@pytest.mark.parametrize("path", sorted(NODE_MOVES))
+def test_a_holder_one_character_past_the_maximum_is_refused_and_changes_nothing(
+    tmp_path: Path, path: str
+) -> None:
+    body = {**NODE_MOVES[path], "holder": "h" * (HOLDER_MAX + 1)}
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        resp = await client.post(path, json=body, headers=AUTH)
+        return resp.status, await resp.json(), node.status()
+
+    status, error, node_status = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 400
+    assert error["error"]["code"] == "invalid_request"
+    assert (node_status["state"], node_status["holder"]) == ("ready", None)
+
+
+def test_a_holder_at_the_maximum_length_holds_the_node(tmp_path: Path) -> None:
+    holder = "h" * HOLDER_MAX
+
+    async def scenario(node: NodeService, client: TestClient[web.Request, web.Application]) -> Any:
+        body = {**NODE_MOVES["/v1/node/switch"], "holder": holder}
+        resp = await client.post("/v1/node/switch", json=body, headers=AUTH)
+        await settle(node)
+        return resp.status, node.status()
+
+    status, node_status = asyncio.run(_with_client(tmp_path, scenario))
+
+    assert status == 202
+    assert node_status["holder"] == holder

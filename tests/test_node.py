@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import signal
 from collections.abc import Callable
@@ -1372,3 +1373,25 @@ def test_failed_stop_retry_during_unheld_crash_recovery_stays_in_error_without_s
     assert status["state"] == "error"
     assert status["active_model"] is None
     assert status["holder"] is None
+
+
+def test_an_expired_holder_with_a_line_break_is_logged_on_one_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="llm_home_lab_client.node")
+
+    async def scenario() -> None:
+        clock = FakeClock()
+        async with running_node(make_config(tmp_path), clock=clock) as node:
+            _switch(node, SECOND_MODEL, holder="gw\nmade-up line")
+            await settle(node)
+            clock.advance(181)
+
+            node.status()
+
+            await settle(node)
+
+    asyncio.run(scenario())
+
+    expiries = [r.getMessage() for r in caplog.records if "expired" in r.getMessage()]
+    assert expiries == ["holder 'gw\\nmade-up line' expired; returning to the default model"]

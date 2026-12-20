@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -28,6 +29,8 @@ from tests.support import (
     DEFAULT_MODEL,
     MISSING_MODEL,
     SECOND_MODEL,
+    SLOW_MODEL,
+    TRAINED_PER_SLOT,
     make_config,
     running_node,
     supplied_trained_context,
@@ -614,3 +617,63 @@ def test_proxy_rewrites_active_model_alias_to_canonical_id(tmp_path: Path) -> No
     forwarded = json.loads(str(data["body"]))
 
     assert forwarded["model"] == DEFAULT_MODEL
+
+
+def test_the_catalog_scan_reads_files_while_the_event_loop_keeps_running(tmp_path: Path) -> None:
+    # The reader returns only once the event loop has run, or after 2 s, so a scan that held
+    # the loop would see the loop stand still.
+    config = make_config(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    released_by_the_loop: list[bool] = []
+
+    def stalled_reader(path: Path) -> int | None:
+        entered.set()
+        released_by_the_loop.append(release.wait(timeout=2.0))
+        return TRAINED_PER_SLOT
+
+    async def scenario() -> None:
+        async with aiohttp.ClientSession() as session:
+            scan = asyncio.create_task(build_catalog(config, session, (None, None), stalled_reader))
+            await asyncio.to_thread(entered.wait, 5.0)
+            release.set()
+            await scan
+
+    asyncio.run(scenario())
+
+    # Two presets, slow-model and missing-model, set no ctx-size, so the scan reads two headers.
+    assert released_by_the_loop == [True, True]
+
+
+def test_a_catalog_refresh_that_starts_during_a_slower_one_still_wins(tmp_path: Path) -> None:
+    # The scan runs in a worker thread, so a refresh can start while an older one is still
+    # reading files. The newer scan must be the catalog the node keeps.
+    config = make_config(tmp_path)
+    older_entered = threading.Event()
+    release_older = threading.Event()
+
+    def older_reader(path: Path) -> int | None:
+        older_entered.set()
+        release_older.wait(timeout=5.0)
+        return 1000
+
+    def newer_reader(path: Path) -> int | None:
+        return 2000
+
+    async def scenario() -> int | None:
+        async with running_node(config, boot=False) as node:
+            node._trained_reader = older_reader
+            older = asyncio.create_task(node.refresh_catalog(announce_change=False))
+            await asyncio.to_thread(older_entered.wait, 5.0)
+            node._trained_reader = newer_reader
+            newer = asyncio.create_task(node.refresh_catalog(announce_change=False))
+            await asyncio.wait({newer}, timeout=1.0)
+            release_older.set()
+            await asyncio.gather(older, newer)
+            model = node._catalog.find("llama-cpp", SLOW_MODEL)
+            return None if model is None else model.context_window
+
+    context_window = asyncio.run(scenario())
+
+    # slow-model has one slot, so its window is the newer reader's per-slot figure.
+    assert context_window == 2000

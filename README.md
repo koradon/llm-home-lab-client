@@ -6,7 +6,7 @@ Node-side client for the llm-home-lab OpenAPI v1 contract.
 - `src/llm_home_lab_client` loads the contract and runs the node service:
   - supervisor: starts the default llama.cpp engine, switches models through `POST /v1/node/switch`, stops the engine for a holder through `POST /v1/node/vacate`, and stops child engines by killing their process group;
   - proxy on `proxy.listen_host:proxy.listen_port` (`0.0.0.0:8081` in the example): public `/health`, and the node operations and engine passthrough behind one shared bearer token;
-  - catalog and passive telemetry: scans `models.ini`, the GGUF cache, the Hugging Face cache, and splash's `/ready` and `/status`; reads memory pressure, swap, and slot counts without blocking requests;
+  - catalog and passive telemetry: scans `models.ini`, the GGUF cache, the Hugging Face cache, and splash's `/ready` and `/status`, reading the files in a worker thread so a slow disk does not hold requests; reads memory pressure, swap, and slot counts without blocking requests;
   - announce client: `POST /v1/nodes/announce` to the gateway at start and on each catalog change;
   - at service start, a bounded `brew upgrade` of only the formulae `node.brew_upgrade` names, off unless it names one.
 - `node.toml` is a documentation example. Every host, path and command in it is a placeholder. The bearer token is not stored in it: `node.token_env` names the environment variable that holds it.
@@ -41,9 +41,16 @@ The engine, brew and the host commands the node runs, such as `sysctl`, get the 
 - The node answers 202, drains slot-occupying requests, stops the engine's whole process group (a llama-server router included), and then reports `state: "vacant"` on `GET /v1/node/status`, with no active engine or model. Wait for `vacant` before starting the other work.
 - Chat completions and the other passthrough paths answer 503 while the node is vacant.
 - The holder TTL (`ttl_s`, default `policy.default_holder_ttl_s`) starts once the node is vacant. The same holder renews it by sending the same call again, which answers 200. Another holder gets 409.
+- `holder` takes 1 to 256 characters on a switch, vacate or release; a longer one answers 400 and changes nothing on the node.
 - `ttl_s` and `drain_timeout_s` here, and `warmup_timeout_s` on a switch, take whole seconds from 1 up to the maximum the contract sets for each: 86400 for `ttl_s`, 3600 for the two timeouts. A value outside that range answers 400 and changes nothing on the node. The node clamps the matching `policy` values in its config into the same range when it starts.
 - `POST /v1/node/release` by the holder, a release with `"force": true`, or the TTL running out starts the default engine and model again. The holder of a vacant node may also switch it straight to a model.
 - The holder lives in memory only. If the node program restarts while the node is vacant, it boots the default engine and model.
+
+## Request limits
+
+- A switch, vacate or release body larger than 16 KiB answers 413 with the contract's error body, and the node reads no more of it. Passthrough bodies, such as chat completions, may be up to 64 MiB.
+- Before forwarding a lab chat, the node reads the engine's slot list to pin the chat to a free slot. It waits at most 200 ms for that list: an engine busy with a batch answers late, and the chat then goes out unpinned and is counted as foreign while it runs.
+- When the engine is a llama-server router (`--models-preset` or `--models-dir` in its command), a passthrough request that does not name the active model is forwarded with `autoload=false`, in place of any `autoload` value the caller set. The router then answers it with an error instead of loading that model, so only `POST /v1/node/switch` loads models. A request that names the active model, by its ID or an alias, is forwarded as sent.
 
 ## Drains, forced releases and callers who hang up
 

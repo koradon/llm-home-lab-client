@@ -2,9 +2,12 @@
 
 Every operation except ``/health`` needs the shared bearer token. A node started without a
 token serves every operation openly; startup allows that only on a loopback listen address or
-with ``proxy.allow_unauthenticated``. Request bodies for node operations are checked against
-the contract before they reach the node. Passthrough requests are forwarded to the active
-engine on 127.0.0.1 with ``Host`` rewritten to ``127.0.0.1``.
+with ``proxy.allow_unauthenticated``. Request bodies for node operations are read up to
+``NODE_MAX_BODY_BYTES`` and checked against the contract before they reach the node.
+Passthrough requests are forwarded to the active engine on 127.0.0.1 with ``Host`` rewritten to
+``127.0.0.1``. A llama-server router loads whichever model a request names; only the node's own
+switch may load one there, so a passthrough request that does not name the active model reaches
+a router with ``autoload=false``.
 
 Each forwarded request runs in a relay task that ends its engine request whenever it stops early:
 when the caller hangs up, when the node cuts a lab chat during a drain, or when the engine sends
@@ -43,6 +46,9 @@ PASSTHROUGH_ROUTES: tuple[tuple[str, str], ...] = (
 )
 UPSTREAM_HOST = "127.0.0.1"
 MAX_BODY_BYTES = 64 * 1024 * 1024
+# A switch, vacate or release body is a few hundred bytes; the cap leaves room for long names
+# without letting one call make the node read and parse megabytes.
+NODE_MAX_BODY_BYTES = 16 * 1024
 HOP_BY_HOP = frozenset(
     {
         "authorization",
@@ -138,7 +144,14 @@ def _node_error(exc: NodeError) -> web.Response:
 
 async def _valid_body(request: web.Request, path: str) -> dict[str, Any] | web.Response:
     try:
-        body: dict[str, Any] = await request.json()
+        body: dict[str, Any] = await request.clone(client_max_size=NODE_MAX_BODY_BYTES).json()
+    except web.HTTPRequestEntityTooLarge:
+        return web.json_response(
+            error_body(
+                "body_too_large", f"a node operation body is at most {NODE_MAX_BODY_BYTES} bytes"
+            ),
+            status=413,
+        )
     except ValueError:
         return web.json_response(error_body("invalid_json", "body is not JSON"), status=400)
     try:
@@ -264,7 +277,7 @@ async def _relay(
             error_body("engine_unavailable", "the engine changed while the request was read"),
             status=503,
         )
-    return await _forward(request, port, payload, relay)
+    return await _forward(request, port, _engine_path(request, node, payload), payload, relay)
 
 
 def _is_post_to(request: web.Request, path: str) -> bool:
@@ -290,6 +303,31 @@ def _drop_caller(request: web.Request) -> None:
     """
     if request.transport is not None:
         request.transport.close()
+
+
+def _engine_path(request: web.Request, node: NodeService, payload: bytes) -> str:
+    """Return the path and query the engine gets: the caller's, but never a router model load.
+
+    A llama-server router serves the model a GET names in its ``model`` query parameter, or a
+    POST in its body's ``model`` field, and loads that model first unless the query says
+    ``autoload=false``. A request that does not name the active model therefore goes out with
+    ``autoload=false`` in place of any value the caller set. Other engines get the path as sent.
+    """
+    if not node.routes_by_model():
+        return request.raw_path
+    requested = request.query.get("model") if request.method == "GET" else _body_model(payload)
+    if requested is not None and node.is_active_model(requested):
+        return request.raw_path
+    return str(request.rel_url.update_query(autoload="false"))
+
+
+def _body_model(payload: bytes) -> str | None:
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        return None
+    model = body.get("model") if isinstance(body, dict) else None
+    return model if isinstance(model, str) else None
 
 
 def _rewrite_model_alias(node: NodeService, payload: bytes) -> bytes:
@@ -334,7 +372,7 @@ async def _pin_to_free_slot(node: NodeService, payload: bytes) -> tuple[bytes, S
 
 
 async def _forward(
-    request: web.Request, port: int, payload: bytes, relay: _Relay
+    request: web.Request, port: int, path: str, payload: bytes, relay: _Relay
 ) -> web.StreamResponse:
     session: aiohttp.ClientSession = request.app[UPSTREAM_KEY]
     headers = {
@@ -343,7 +381,7 @@ async def _forward(
         if k.lower() not in HOP_BY_HOP and k.lower() != "content-encoding"
     }
     headers["Host"] = UPSTREAM_HOST
-    url = f"http://{UPSTREAM_HOST}:{port}{request.raw_path}"
+    url = f"http://{UPSTREAM_HOST}:{port}{path}"
     try:
         upstream = await session.request(
             request.method, url, headers=headers, data=payload, allow_redirects=False

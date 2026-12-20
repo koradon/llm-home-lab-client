@@ -2,11 +2,13 @@
 
 llama.cpp models come from ``models.ini`` and the GGUF cache. Splash models come from the local
 Hugging Face cache, and splash's own ``/ready`` and ``/status`` say which model is loaded.
-Scanning never starts an engine.
+Scanning never starts an engine. ``build_catalog`` reads the files in a worker thread, so a slow
+or stalled disk holds only that thread and the node keeps answering requests meanwhile.
 """
 
 from __future__ import annotations
 
+import asyncio
 import configparser
 import hashlib
 import json
@@ -547,7 +549,10 @@ async def build_catalog(
     active: tuple[str | None, str | None],
     trained: TrainedContextReader = read_trained_context,
 ) -> Catalog:
-    """Scan every managed engine. ``active`` is the (engine, model) currently serving, if any."""
+    """Scan every managed engine. ``active`` is the (engine, model) currently serving, if any.
+
+    The file reads run in a worker thread; ``trained`` is called there too.
+    """
     active_engine, active_model = active
     engines: dict[str, tuple[Model, ...]] = {}
     for name, engine in config.engines.items():
@@ -555,14 +560,15 @@ async def build_catalog(
             engines[name] = ()
         elif name == LLAMA_ENGINE:
             loaded = active_model if active_engine == name else None
-            engines[name] = scan_llama_cpp(config.paths, loaded, trained)
+            engines[name] = await asyncio.to_thread(scan_llama_cpp, config.paths, loaded, trained)
         elif name == SPLASH_ENGINE:
             if not _binary_available(engine.command):
                 engines[name] = ()
                 continue
             status = await fetch_splash_status(session, f"http://127.0.0.1:{engine.port}")
             loaded = active_model if active_engine == name else status.model
-            engines[name] = scan_splash(
+            engines[name] = await asyncio.to_thread(
+                scan_splash,
                 config.paths.hf_cache,
                 loaded,
                 default_context_window=_configured_splash_context(engine.command),

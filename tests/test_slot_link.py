@@ -149,6 +149,25 @@ def test_non_chat_passthrough_body_gets_no_id_slot(tmp_path: Path) -> None:
     assert json.loads(echoed["body"]) == {"content": "hi"}
 
 
+def test_a_lab_chat_does_not_wait_a_second_for_a_late_slot_list(tmp_path: Path) -> None:
+    # The engine answers the list after 1 s with every slot free, so a chat that waited for it
+    # would be pinned.
+    config = make_config(tmp_path, llama_extra=("--slots-delay", "1.0"))
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        async with running_node(config) as node:
+            app = create_app(node, DOCUMENT, TOKEN)
+            async with TestClient(TestServer(app)) as client:
+                resp = await client.post("/v1/chat/completions", json=CHAT, headers=AUTH)
+                echoed: dict[str, Any] = await resp.json()
+            return echoed, node.status()
+
+    echoed, status = asyncio.run(scenario())
+
+    assert json.loads(echoed["body"]) == CHAT
+    assert status["lab_in_flight"] == 0
+
+
 def test_foreign_request_on_the_pinned_slot_is_counted_while_the_lab_relay_is_open(
     tmp_path: Path,
 ) -> None:
@@ -215,8 +234,10 @@ def test_link_created_while_a_sample_is_fetching_survives_that_sample(tmp_path: 
             pending = [True]
             linked: list[SlotLink | None] = []
 
-            async def fetch_and_link(session: aiohttp.ClientSession, url: str) -> Any:
-                result = await real_fetch(session, url)
+            async def fetch_and_link(
+                session: aiohttp.ClientSession, url: str, **options: float
+            ) -> Any:
+                result = await real_fetch(session, url, **options)
                 if pending:
                     pending.clear()
                     linked.append(await node.link_slot())
@@ -250,8 +271,10 @@ def test_link_created_during_a_fetch_that_shows_its_slot_busy_is_not_foreign(
             pending = [True]
             linked: list[SlotLink | None] = []
 
-            async def fetch_and_link(session: aiohttp.ClientSession, url: str) -> Any:
-                result = await real_fetch(session, url)
+            async def fetch_and_link(
+                session: aiohttp.ClientSession, url: str, **options: float
+            ) -> Any:
+                result = await real_fetch(session, url, **options)
                 if pending:
                     pending.clear()
                     await _set_foreign(_engine_port(node), [])
@@ -284,8 +307,10 @@ def test_a_lab_link_that_ends_during_the_slots_fetch_still_covers_its_slot(tmp_p
             real_fetch = fetch_json
             ended = [True]
 
-            async def fetch_then_end(session: aiohttp.ClientSession, url: str) -> Any:
-                result = await real_fetch(session, url)
+            async def fetch_then_end(
+                session: aiohttp.ClientSession, url: str, **options: float
+            ) -> Any:
+                result = await real_fetch(session, url, **options)
                 if ended:
                     ended.clear()
                     node.end_request(occupies_slot=False, link=link)
@@ -313,8 +338,10 @@ def test_a_link_chosen_while_the_engine_is_switched_away_is_not_left_behind(tmp_
             real_fetch = fetch_json
             pending = [True]
 
-            async def fetch_then_switch(session: aiohttp.ClientSession, url: str) -> Any:
-                result = await real_fetch(session, url)
+            async def fetch_then_switch(
+                session: aiohttp.ClientSession, url: str, **options: float
+            ) -> Any:
+                result = await real_fetch(session, url, **options)
                 if pending:
                     pending.clear()
                     node.switch(
@@ -347,8 +374,10 @@ def test_sample_fetch_that_outlives_an_engine_stop_writes_no_engine_values(tmp_p
             real_fetch = fetch_json
             stopped = [False]
 
-            async def fetch_then_stop(session: aiohttp.ClientSession, url: str) -> Any:
-                result = await real_fetch(session, url)
+            async def fetch_then_stop(
+                session: aiohttp.ClientSession, url: str, **options: float
+            ) -> Any:
+                result = await real_fetch(session, url, **options)
                 if not stopped[0]:
                     stopped[0] = True
                     await node.shutdown()

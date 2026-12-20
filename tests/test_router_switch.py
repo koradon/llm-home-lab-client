@@ -9,8 +9,14 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 from llm_home_lab_client.config import EngineConfig, NodeConfig, Policy
+from llm_home_lab_client.contract import load_contract
+from llm_home_lab_client.proxy import create_app
 from tests.support import (
     DEFAULT_MODEL,
     FAKE_ENGINE,
@@ -23,6 +29,9 @@ from tests.support import (
 
 HOLDER = "lab-gateway"
 SPLASH_MODEL = "qwen4-35b-a3b"
+DEFAULT_ALIAS = "gemma-4-e4b-it"
+TOKEN = "router-test-token"
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 def _make_router_config(
@@ -293,3 +302,64 @@ def test_vacate_stops_the_whole_router_and_release_loads_the_default_in_a_new_on
     assert [model for _, model in loads] == [DEFAULT_MODEL, DEFAULT_MODEL]
     assert loads[0][0] == str(router_pid)
     assert loads[1][0] != str(router_pid)
+
+
+async def _engine_paths(
+    config: NodeConfig, requests: dict[str, tuple[str, str, dict[str, Any] | None]]
+) -> dict[str, str]:
+    """Send each named request through the node and return the path the engine was asked for."""
+    seen: dict[str, str] = {}
+    async with running_node(config) as node:
+        app = create_app(node, load_contract(), TOKEN)
+        client: TestClient[web.Request, web.Application]
+        async with TestClient(TestServer(app)) as client:
+            for name, (method, path, body) in requests.items():
+                resp = await client.request(method, path, json=body, headers=AUTH)
+                seen[name] = (await resp.json())["path"]
+    return seen
+
+
+def test_a_router_gets_autoload_false_on_requests_that_do_not_name_the_active_model(
+    tmp_path: Path,
+) -> None:
+    # A llama-server router loads the model a request names unless the query says
+    # autoload=false, so these requests could otherwise load a model the node does not serve.
+    config = _make_router_config(tmp_path, tmp_path / "loads.log")
+    requests: dict[str, tuple[str, str, dict[str, Any] | None]] = {
+        "props of another model": ("GET", f"/props?model={SECOND_MODEL}&autoload=true", None),
+        "router props": ("GET", "/props", None),
+        "tokenize": ("POST", "/tokenize", {"model": SECOND_MODEL, "content": "hi"}),
+        "template": ("POST", "/apply-template?autoload=1", {"model": SECOND_MODEL}),
+        "chat": ("POST", "/v1/chat/completions", {"model": SECOND_MODEL, "messages": []}),
+    }
+
+    seen = asyncio.run(_engine_paths(config, requests))
+
+    assert seen == {
+        "props of another model": f"/props?model={SECOND_MODEL}&autoload=false",
+        "router props": "/props?autoload=false",
+        "tokenize": "/tokenize?autoload=false",
+        "template": "/apply-template?autoload=false",
+        "chat": "/v1/chat/completions?autoload=false",
+    }
+
+
+def test_a_router_gets_requests_naming_the_active_model_or_its_alias_as_sent(
+    tmp_path: Path,
+) -> None:
+    config = _make_router_config(tmp_path, tmp_path / "loads.log")
+    requests: dict[str, tuple[str, str, dict[str, Any] | None]] = {
+        "props by ID": ("GET", f"/props?model={DEFAULT_MODEL}&autoload=true", None),
+        "props by alias": ("GET", f"/props?model={DEFAULT_ALIAS}", None),
+        "tokenize by alias": ("POST", "/tokenize", {"model": DEFAULT_ALIAS, "content": "hi"}),
+        "chat by ID": ("POST", "/v1/chat/completions", {"model": DEFAULT_MODEL, "messages": []}),
+    }
+
+    seen = asyncio.run(_engine_paths(config, requests))
+
+    assert seen == {
+        "props by ID": f"/props?model={DEFAULT_MODEL}&autoload=true",
+        "props by alias": f"/props?model={DEFAULT_ALIAS}",
+        "tokenize by alias": "/tokenize",
+        "chat by ID": "/v1/chat/completions",
+    }
