@@ -6,6 +6,7 @@ variable that holds it.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import tomllib
 from dataclasses import dataclass, replace
@@ -17,6 +18,7 @@ from llm_home_lab_client.contract import TimingCeilings, timing_ceilings
 
 LOG = logging.getLogger(__name__)
 MANAGED_KIND = "managed"
+LOOPBACK_NAME = "localhost"
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,20 @@ class NodeConfig:
     policy: Policy
     engines: dict[str, EngineConfig]
     paths: Paths
+    allow_unauthenticated: bool = False
+
+    @property
+    def listens_on_loopback(self) -> bool:
+        """Whether ``listen_host`` is ``localhost`` or a loopback IP address.
+
+        Any other host name counts as reachable from outside, since the name is not resolved.
+        """
+        if self.listen_host.lower() == LOOPBACK_NAME:
+            return True
+        try:
+            return ipaddress.ip_address(self.listen_host).is_loopback
+        except ValueError:
+            return False
 
     def managed_engine(self, name: str) -> EngineConfig:
         """Return a managed engine by name; raise KeyError for unknown or observed engines."""
@@ -114,6 +130,14 @@ def _bound_policy(policy: Policy, ceilings: TimingCeilings) -> Policy:
     )
 
 
+def _allow_unauthenticated(proxy: dict[str, Any]) -> bool:
+    value = proxy.get("allow_unauthenticated", False)
+    # A quoted "false" would be truthy, so only a TOML boolean is accepted.
+    if not isinstance(value, bool):
+        raise ValueError(f"proxy.allow_unauthenticated must be true or false, not {value!r}")
+    return value
+
+
 def load_config(path: Path) -> NodeConfig:
     """Parse node.toml at ``path``, check the policy names a managed engine, bound its timings."""
     with path.open("rb") as handle:
@@ -145,4 +169,5 @@ def load_config(path: Path) -> NodeConfig:
             gguf_cache=Path(str(paths["gguf_cache"])).expanduser(),
             hf_cache=Path(str(paths["hf_cache"])).expanduser(),
         ),
+        allow_unauthenticated=_allow_unauthenticated(proxy),
     )

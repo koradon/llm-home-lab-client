@@ -39,6 +39,31 @@ def read_token(env_name: str) -> str | None:
     return os.environ.get(env_name) or None
 
 
+def check_auth(config: NodeConfig, token: str | None) -> None:
+    """Refuse to run without a token unless the proxy listens on loopback or the config allows it.
+
+    The refusal is a SystemExit, so the command prints its message and exits with status 1.
+    """
+    if token:
+        return
+    if not config.listens_on_loopback and not config.allow_unauthenticated:
+        missing = (
+            f"environment variable {config.token_env} is unset or empty"
+            if config.token_env
+            else "node.token_env is not set"
+        )
+        raise SystemExit(
+            f"refusing to start without a bearer token: {missing} and proxy.listen_host "
+            f"{config.listen_host!r} is not a loopback address; set the token, listen on "
+            "127.0.0.1, or set proxy.allow_unauthenticated = true"
+        )
+    LOG.warning(
+        "running without bearer auth: anyone who reaches %s:%s can use every node operation",
+        config.listen_host,
+        config.listen_port,
+    )
+
+
 async def _every(interval_s: float, step: Callable[[], Awaitable[None]]) -> None:
     while True:
         try:
@@ -69,8 +94,7 @@ async def _brew_then_boot(node: NodeService, timeout_s: float) -> None:
 
 
 async def run(config: NodeConfig, token: str | None) -> None:
-    if not token:
-        LOG.info("starting without bearer auth (no token configured)")
+    check_auth(config, token)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
