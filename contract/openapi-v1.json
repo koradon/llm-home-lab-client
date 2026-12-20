@@ -180,7 +180,7 @@
             }
           },
           "400": {
-            "description": "The request body is malformed: not JSON, or it fails the switch request schema.",
+            "description": "The request body is malformed: not JSON, or it fails the switch request schema, for example a timing field outside its range. The node's state does not change.",
             "content": {
               "application/json": {
                 "schema": {
@@ -245,7 +245,7 @@
             }
           },
           "400": {
-            "description": "The request body is malformed: not JSON, or it fails the vacate request schema.",
+            "description": "The request body is malformed: not JSON, or it fails the vacate request schema, for example a timing field outside its range. The node's state does not change.",
             "content": {
               "application/json": {
                 "schema": {
@@ -723,6 +723,7 @@
       },
       "Policy": {
         "type": "object",
+        "description": "The node's defaults for switch and vacate. Each timing value is at most the maximum of the request field it fills; the node clamps a configured value above it.",
         "required": [
           "default_engine",
           "default_model",
@@ -744,21 +745,25 @@
           "default_holder_ttl_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 86400,
             "default": 180
           },
           "drain_timeout_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 3600,
             "default": 180
           },
           "warm_switch_timeout_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 3600,
             "default": 300
           },
           "cold_warmup_timeout_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 3600,
             "default": 1200
           }
         }
@@ -1034,16 +1039,19 @@
           "ttl_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 86400,
             "description": "Holder TTL in seconds. Defaults to policy.default_holder_ttl_s."
           },
           "drain_timeout_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 3600,
             "description": "Drain timeout in seconds. Defaults to policy.drain_timeout_s."
           },
           "warmup_timeout_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 3600,
             "description": "Warmup timeout in seconds. Defaults to policy.warm_switch_timeout_s, or policy.cold_warmup_timeout_s when the model is cold."
           }
         }
@@ -1062,11 +1070,13 @@
           "ttl_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 86400,
             "description": "Holder TTL in seconds, counted from the moment the node is vacant. Defaults to policy.default_holder_ttl_s."
           },
           "drain_timeout_s": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 3600,
             "description": "Drain timeout in seconds. Defaults to policy.drain_timeout_s."
           }
         }

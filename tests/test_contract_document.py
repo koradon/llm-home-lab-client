@@ -153,3 +153,36 @@ def test_servers_use_generic_example_hosts(document: dict[str, Any]) -> None:
     urls = [server["url"] for server in document["servers"]]
 
     assert urls == ["http://node-a.example:8081"]
+
+
+def test_policy_timings_share_the_maximum_of_the_request_field_they_fill(
+    document: dict[str, Any],
+) -> None:
+    # The node reads its ceilings from SwitchRequest alone, and the gateway sends the policy
+    # timings back as switch and vacate fields, so every copy of a maximum has to agree.
+    schemas = document["components"]["schemas"]
+    switch = schemas["SwitchRequest"]["properties"]
+    vacate = schemas["VacateRequest"]["properties"]
+    policy = schemas["Policy"]["properties"]
+    copies = {
+        "VacateRequest.ttl_s": (vacate["ttl_s"], switch["ttl_s"]),
+        "VacateRequest.drain_timeout_s": (vacate["drain_timeout_s"], switch["drain_timeout_s"]),
+        "Policy.default_holder_ttl_s": (policy["default_holder_ttl_s"], switch["ttl_s"]),
+        "Policy.drain_timeout_s": (policy["drain_timeout_s"], switch["drain_timeout_s"]),
+        "Policy.warm_switch_timeout_s": (
+            policy["warm_switch_timeout_s"],
+            switch["warmup_timeout_s"],
+        ),
+        "Policy.cold_warmup_timeout_s": (
+            policy["cold_warmup_timeout_s"],
+            switch["warmup_timeout_s"],
+        ),
+    }
+
+    disagreeing = {
+        name: (copy.get("maximum"), source["maximum"])
+        for name, (copy, source) in copies.items()
+        if copy.get("maximum") != source["maximum"]
+    }
+
+    assert disagreeing == {}

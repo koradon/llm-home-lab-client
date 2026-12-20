@@ -21,6 +21,7 @@ Node-side client for the llm-home-lab OpenAPI v1 contract.
 - The node answers 202, drains slot-occupying requests, stops the engine's whole process group (a llama-server router included), and then reports `state: "vacant"` on `GET /v1/node/status`, with no active engine or model. Wait for `vacant` before starting the other work.
 - Chat completions and the other passthrough paths answer 503 while the node is vacant.
 - The holder TTL (`ttl_s`, default `policy.default_holder_ttl_s`) starts once the node is vacant. The same holder renews it by sending the same call again, which answers 200. Another holder gets 409.
+- `ttl_s` and `drain_timeout_s` here, and `warmup_timeout_s` on a switch, take whole seconds from 1 up to the maximum the contract sets for each: 86400 for `ttl_s`, 3600 for the two timeouts. A value outside that range answers 400 and changes nothing on the node. The node clamps the matching `policy` values in its config into the same range when it starts.
 - `POST /v1/node/release` by the holder, a release with `"force": true`, or the TTL running out starts the default engine and model again. The holder of a vacant node may also switch it straight to a model.
 - The holder lives in memory only. If the node program restarts while the node is vacant, it boots the default engine and model.
 

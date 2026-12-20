@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from functools import cache
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,26 @@ def load_contract(path: Path = CONTRACT_PATH) -> dict[str, Any]:
     with path.open(encoding="utf-8") as handle:
         document: dict[str, Any] = json.load(handle)
     return document
+
+
+@dataclass(frozen=True)
+class TimingCeilings:
+    """The contract's maximum, in seconds, for the holder TTL and the timeouts of a node move."""
+
+    holder_ttl_s: int
+    drain_timeout_s: int
+    warmup_timeout_s: int
+
+
+@cache
+def timing_ceilings(path: Path = CONTRACT_PATH) -> TimingCeilings:
+    """Read the maxima of the switch request's timing fields, the contract's only copy of them."""
+    fields = load_contract(path)["components"]["schemas"]["SwitchRequest"]["properties"]
+    return TimingCeilings(
+        holder_ttl_s=int(fields["ttl_s"]["maximum"]),
+        drain_timeout_s=int(fields["drain_timeout_s"]["maximum"]),
+        warmup_timeout_s=int(fields["warmup_timeout_s"]["maximum"]),
+    )
 
 
 def get_operation(document: dict[str, Any], path: str, method: str) -> dict[str, Any]:

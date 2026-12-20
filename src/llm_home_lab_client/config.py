@@ -6,12 +6,16 @@ variable that holds it.
 
 from __future__ import annotations
 
+import logging
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from llm_home_lab_client.contract import TimingCeilings, timing_ceilings
+
+LOG = logging.getLogger(__name__)
 MANAGED_KIND = "managed"
 
 
@@ -80,15 +84,45 @@ def _engine(name: str, spec: dict[str, Any]) -> EngineConfig:
     )
 
 
+def _seconds_within(name: str, value: int, ceiling: int) -> int:
+    bounded = max(1, min(value, ceiling))
+    if bounded != value:
+        LOG.warning("policy.%s = %s is outside 1..%s; using %s", name, value, ceiling, bounded)
+    return bounded
+
+
+def _bound_policy(policy: Policy, ceilings: TimingCeilings) -> Policy:
+    """Clamp each policy timing to the contract's range for the request field it fills.
+
+    The gateway sends these values back as switch and vacate fields, so a value above the
+    maximum would get every such request refused with 400.
+    """
+    return replace(
+        policy,
+        default_holder_ttl_s=_seconds_within(
+            "default_holder_ttl_s", policy.default_holder_ttl_s, ceilings.holder_ttl_s
+        ),
+        drain_timeout_s=_seconds_within(
+            "drain_timeout_s", policy.drain_timeout_s, ceilings.drain_timeout_s
+        ),
+        warm_switch_timeout_s=_seconds_within(
+            "warm_switch_timeout_s", policy.warm_switch_timeout_s, ceilings.warmup_timeout_s
+        ),
+        cold_warmup_timeout_s=_seconds_within(
+            "cold_warmup_timeout_s", policy.cold_warmup_timeout_s, ceilings.warmup_timeout_s
+        ),
+    )
+
+
 def load_config(path: Path) -> NodeConfig:
-    """Parse node.toml at ``path`` and check the policy names a managed engine."""
+    """Parse node.toml at ``path``, check the policy names a managed engine, bound its timings."""
     with path.open("rb") as handle:
         raw: dict[str, Any] = tomllib.load(handle)
 
     node = raw["node"]
     proxy = raw["proxy"]
     paths = raw["paths"]
-    policy = Policy(**raw["policy"])
+    policy = _bound_policy(Policy(**raw["policy"]), timing_ceilings())
     engines = {name: _engine(name, spec) for name, spec in raw["engines"].items()}
 
     default = engines.get(policy.default_engine)
