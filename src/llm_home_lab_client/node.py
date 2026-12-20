@@ -27,6 +27,7 @@ from llm_home_lab_client.catalog import (
     read_trained_context,
 )
 from llm_home_lab_client.config import EngineConfig, NodeConfig
+from llm_home_lab_client.contract import timing_ceilings
 from llm_home_lab_client.process import POLL_S, Backoff, ManagedProcess, ProcessError, fetch_json
 from llm_home_lab_client.telemetry import HostTelemetry
 
@@ -101,6 +102,16 @@ def _router_model_state(payload: Any, model_id: str) -> str | None:
             return "failed"
         return str(value) if value is not None else None
     return None
+
+
+def _check_seconds(name: str, value: int | None, ceiling: int) -> None:
+    """Refuse a timing outside the contract's range with 400.
+
+    Without the ceiling a huge value overflows ``float`` or ``timedelta``, and a merely large
+    one holds the node for years.
+    """
+    if value is not None and not 1 <= value <= ceiling:
+        raise NodeError(400, "invalid_request", f"{name} must be between 1 and {ceiling} seconds")
 
 
 def _iso(moment: datetime | None) -> str | None:
@@ -241,6 +252,15 @@ class NodeService:
         drain_timeout_s: int | None,
         warmup_timeout_s: int | None,
     ) -> tuple[int, dict[str, Any]]:
+        """Start a switch, or renew the holder when the model already serves for it.
+
+        Every value is checked and computed before the first state change, so a refusal leaves
+        the node as it was.
+        """
+        ceilings = timing_ceilings()
+        _check_seconds("ttl_s", ttl_s, ceilings.holder_ttl_s)
+        _check_seconds("drain_timeout_s", drain_timeout_s, ceilings.drain_timeout_s)
+        _check_seconds("warmup_timeout_s", warmup_timeout_s, ceilings.warmup_timeout_s)
         self.expire_holder()
         try:
             self._config.managed_engine(engine)
@@ -252,24 +272,22 @@ class NodeService:
         if not target.weights_present:
             raise NodeError(412, "weights_missing", f"weights for {model!r} are not present")
         self._refuse_unless_free_for(holder)
+        policy = self._config.policy
+        ttl = timedelta(seconds=ttl_s or policy.default_holder_ttl_s)
+        drain = float(drain_timeout_s or policy.drain_timeout_s)
+        warm = float(warmup_timeout_s or self._warm_timeout(target))
 
-        ttl = ttl_s or self._config.policy.default_holder_ttl_s
         if self._holder == holder and self._state == "ready" and self._serving(engine, model):
-            self._holder_expires = self._now() + timedelta(seconds=ttl)
+            self._holder_expires = self._now() + ttl
             return 200, self.status()
 
         self._holder = holder
         self._holder_expires = None
-        policy = self._config.policy
-        drain = drain_timeout_s or policy.drain_timeout_s
-        warm = warmup_timeout_s or self._warm_timeout(target)
         if not self._child_running():
             self._generation += 1
         self._state = "draining"
         self._set_stage("drain")
-        self._spawn(
-            self._transition(engine, target, float(drain), float(warm), holder=holder, ttl_s=ttl)
-        )
+        self._spawn(self._transition(engine, target, drain, warm, holder=holder, ttl=ttl))
         return 202, self.status()
 
     def vacate(
@@ -279,24 +297,29 @@ class NodeService:
 
         Answers 200 when the holder renews a node that is already vacant for it, and 202 when
         the drain and unload start. The TTL is armed once the node is vacant, so a slow drain
-        cannot expire the holder before the engine has stopped.
+        cannot expire the holder before the engine has stopped. Every value is checked and
+        computed before the first state change, so a refusal leaves the node as it was.
         """
+        ceilings = timing_ceilings()
+        _check_seconds("ttl_s", ttl_s, ceilings.holder_ttl_s)
+        _check_seconds("drain_timeout_s", drain_timeout_s, ceilings.drain_timeout_s)
         self.expire_holder()
         self._refuse_unless_free_for(holder)
+        policy = self._config.policy
+        ttl = timedelta(seconds=ttl_s or policy.default_holder_ttl_s)
+        drain = float(drain_timeout_s or policy.drain_timeout_s)
 
-        ttl = ttl_s or self._config.policy.default_holder_ttl_s
         if self._holder == holder and self._state == "vacant":
-            self._holder_expires = self._now() + timedelta(seconds=ttl)
+            self._holder_expires = self._now() + ttl
             return 200, self.status()
 
         self._holder = holder
         self._holder_expires = None
-        drain = drain_timeout_s or self._config.policy.drain_timeout_s
         if not self._child_running():
             self._generation += 1
         self._state = "draining"
         self._set_stage("drain")
-        self._spawn(self._vacate(float(drain), holder=holder, ttl_s=ttl))
+        self._spawn(self._vacate(drain, holder=holder, ttl=ttl))
         return 202, self.status()
 
     def release(self, *, holder: str, force: bool) -> int:
@@ -561,7 +584,7 @@ class NodeService:
         warm_s: float,
         *,
         holder: str | None = None,
-        ttl_s: int = 0,
+        ttl: timedelta | None = None,
         revert: object | None = None,
     ) -> None:
         async with self._lock:
@@ -574,8 +597,13 @@ class NodeService:
                     await self._switch_locked(engine, model, drain_s, warm_s, revert)
                 if self._state == "ready" and self._other_revert_pending(revert):
                     self._state = "releasing"
-                if holder is not None and self._holder == holder and self._state == "ready":
-                    self._holder_expires = self._now() + timedelta(seconds=ttl_s)
+                if (
+                    holder is not None
+                    and ttl is not None
+                    and self._holder == holder
+                    and self._state == "ready"
+                ):
+                    self._holder_expires = self._now() + ttl
                 if (
                     revert is not None
                     and self._revert_token is revert
@@ -590,7 +618,7 @@ class NodeService:
                 self._clear_stage()
         await self.refresh_catalog(announce_change=True)
 
-    async def _vacate(self, drain_s: float, *, holder: str, ttl_s: int) -> None:
+    async def _vacate(self, drain_s: float, *, holder: str, ttl: timedelta) -> None:
         async with self._lock:
             try:
                 if self._other_revert_pending(None):
@@ -598,7 +626,7 @@ class NodeService:
                 elif await self._drain_or_abandon_locked(drain_s, "vacate", None):
                     await self._vacate_locked()
                 if self._holder == holder and self._state == "vacant":
-                    self._holder_expires = self._now() + timedelta(seconds=ttl_s)
+                    self._holder_expires = self._now() + ttl
             finally:
                 self._rearm_holder_after_failure()
                 self._clear_stage()

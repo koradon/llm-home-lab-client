@@ -1,6 +1,7 @@
 # Documentation example only. Every host, address, path and command here is a generic placeholder.
 # The policy numbers below are the same values recorded in contract/openapi-v1.json
-# (GET /v1/node/capabilities, policy). src/llm_home_lab_client/config.py reads this file.
+# (GET /v1/node/capabilities, policy). src/llm_home_lab_client/config.py reads this file and clamps
+# each policy timing into the contract's range for the switch or vacate field it fills.
 # The bearer token is not stored here: node.token_env names the environment variable holding it.
 
 [node]
