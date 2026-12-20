@@ -3,7 +3,8 @@
 Boot and every expiry or release land on the default engine and model. A switch moves through
 drain, unload, load and warmup. A vacate moves through drain and unload and leaves no engine
 running, state ``vacant``, until the holder releases or expires. Transitions are serialized by
-one lock, and a failed transition reverts to the default model.
+one lock, and a failed transition reverts to the default model. ``NodeLifecycle`` keeps the state
+and the holder, and refuses a move its transition table does not list.
 
 A drain waits for lab chats, but never past its deadline: the chats still in flight then are
 cut, and so are the ones a forced release finds, so one stuck chat cannot hold the lock.
@@ -31,6 +32,7 @@ from llm_home_lab_client.catalog import (
 )
 from llm_home_lab_client.config import EngineConfig, NodeConfig
 from llm_home_lab_client.contract import timing_ceilings
+from llm_home_lab_client.lifecycle import NodeLifecycle, NodeState
 from llm_home_lab_client.process import (
     POLL_S,
     Backoff,
@@ -43,6 +45,8 @@ from llm_home_lab_client.telemetry import HostTelemetry
 
 LOG = logging.getLogger(__name__)
 LOCAL_BASE = "http://127.0.0.1:{port}"
+# A switch or vacate may start only from these states; in any other the node boots or a move runs.
+SETTLED_STATES = frozenset({NodeState.READY, NodeState.VACANT, NodeState.ERROR})
 # The longest a lab chat waits for the slot list it is pinned from. An engine busy with a batch
 # answers GET /slots only once the batch ends, which can take seconds; past this the chat goes
 # out unpinned instead of waiting.
@@ -162,14 +166,12 @@ class NodeService:
         self._watchers: set[asyncio.Task[None]] = set()
         self._child: ManagedProcess | None = None
         self._generation = 0
-        self._state = "idle"
+        self._lifecycle = NodeLifecycle()
         self._engine: str | None = None
         self._model: str | None = None
         self._catalog = Catalog(engines={})
         self._catalog_lock = asyncio.Lock()
         self._revision = self._catalog.revision()
-        self._holder: str | None = None
-        self._holder_expires: datetime | None = None
         self._revert_token: object | None = None
         self._stage: str | None = None
         self._stage_started = 0.0
@@ -185,7 +187,7 @@ class NodeService:
 
     @property
     def state(self) -> str:
-        return self._state
+        return self._lifecycle.state.value
 
     @property
     def catalog_revision(self) -> str:
@@ -193,11 +195,13 @@ class NodeService:
 
     def status(self) -> dict[str, Any]:
         self.expire_holder()
+        state = self._lifecycle.state
+        holder = self._lifecycle.holder
         return {
             "contract_version": self._config.contract_version,
             "catalog_revision": self._revision,
-            "state": self._state,
-            "ready": self._state == "ready",
+            "state": state.value,
+            "ready": state is NodeState.READY,
             "active_engine": self._engine,
             "active_model": self._model,
             "engine_total_slots": self._total_slots(),
@@ -206,8 +210,8 @@ class NodeService:
             "external_load": self._foreign_in_flight > 0,
             "memory_pressure": self._memory_pressure,
             "swap_used_mb": self._swap_used_mb,
-            "holder": self._holder,
-            "holder_expires_at": _iso(self._holder_expires),
+            "holder": holder.name if holder is not None else None,
+            "holder_expires_at": _iso(holder.expires_at if holder is not None else None),
             "transition": self._transition_body(),
         }
 
@@ -250,7 +254,7 @@ class NodeService:
         async with self._lock:
             model = self._catalog.find(engine, model_id)
             if model is None:
-                self._state = "error"
+                self._lifecycle.move_to(NodeState.ERROR)
                 LOG.error("default model %s is not in the catalog", model_id)
             else:
                 await self._activate_locked(
@@ -296,15 +300,18 @@ class NodeService:
         drain = float(drain_timeout_s or policy.drain_timeout_s)
         warm = float(warmup_timeout_s or self._warm_timeout(target))
 
-        if self._holder == holder and self._state == "ready" and self._serving(engine, model):
-            self._holder_expires = self._now() + ttl
+        if (
+            self._lifecycle.held_by(holder)
+            and self._lifecycle.in_state(NodeState.READY)
+            and self._serving(engine, model)
+        ):
+            self._lifecycle.arm(self._now() + ttl)
             return 200, self.status()
 
-        self._holder = holder
-        self._holder_expires = None
+        self._lifecycle.move_to(NodeState.DRAINING)
+        self._lifecycle.hold(holder)
         if not self._child_running():
             self._generation += 1
-        self._state = "draining"
         self._set_stage("drain")
         self._spawn(self._transition(engine, target, drain, warm, holder=holder, ttl=ttl))
         return 202, self.status()
@@ -328,15 +335,14 @@ class NodeService:
         ttl = timedelta(seconds=ttl_s or policy.default_holder_ttl_s)
         drain = float(drain_timeout_s or policy.drain_timeout_s)
 
-        if self._holder == holder and self._state == "vacant":
-            self._holder_expires = self._now() + ttl
+        if self._lifecycle.held_by(holder) and self._lifecycle.in_state(NodeState.VACANT):
+            self._lifecycle.arm(self._now() + ttl)
             return 200, self.status()
 
-        self._holder = holder
-        self._holder_expires = None
+        self._lifecycle.move_to(NodeState.DRAINING)
+        self._lifecycle.hold(holder)
         if not self._child_running():
             self._generation += 1
-        self._state = "draining"
         self._set_stage("drain")
         self._spawn(self._vacate(drain, holder=holder, ttl=ttl))
         return 202, self.status()
@@ -348,14 +354,15 @@ class NodeService:
         ends now and the revert's own drain finds nothing to wait for.
         """
         self.expire_holder()
-        if self._holder is None:
+        current = self._lifecycle.holder
+        if current is None:
             return 204
-        if self._holder != holder and not force:
+        if current.name != holder and not force:
             raise NodeError(403, "holder_mismatch", "holder does not match and force is not set")
-        if self._state == "ready" and self._serving(*self._default_pair()):
-            self._clear_holder()
+        if self._lifecycle.in_state(NodeState.READY) and self._serving(*self._default_pair()):
+            self._lifecycle.clear_holder()
             return 204
-        self._holder_expires = None
+        self._lifecycle.disarm()
         if self._revert_token is None:
             self._schedule_revert()
         if force:
@@ -364,14 +371,15 @@ class NodeService:
 
     def expire_holder(self) -> None:
         """Clear a holder whose TTL has passed and return the node to the default model."""
-        if self._holder_expires is None or self._now() < self._holder_expires:
+        holder = self._lifecycle.holder
+        if holder is None or not holder.expired(self._now()):
             return
         # %r: the holder is the caller's own string, and quoting it keeps any line break in it
         # from starting a line of its own in the log.
-        LOG.info("holder %r expired; returning to the default model", self._holder)
-        self._holder_expires = None
-        if self._state == "ready" and self._serving(*self._default_pair()):
-            self._clear_holder()
+        LOG.info("holder %r expired; returning to the default model", holder.name)
+        self._lifecycle.disarm()
+        if self._lifecycle.in_state(NodeState.READY) and self._serving(*self._default_pair()):
+            self._lifecycle.clear_holder()
             return
         if self._revert_token is None:
             self._schedule_revert()
@@ -405,8 +413,12 @@ class NodeService:
     def begin_request(self, occupies_slot: bool) -> int:
         """Return the serving engine's port; count the request only when it occupies a slot."""
         engine = self._engine
-        if self._state != "ready" or engine is None or not self._child_running():
-            raise NodeError(503, "engine_unavailable", f"node is {self._state}")
+        if (
+            not self._lifecycle.in_state(NodeState.READY)
+            or engine is None
+            or not self._child_running()
+        ):
+            raise NodeError(503, "engine_unavailable", f"node is {self._lifecycle.state.value}")
         if occupies_slot:
             self._lab_in_flight += 1
         return self._config.managed_engine(engine).port
@@ -461,7 +473,11 @@ class NodeService:
         host = await self._telemetry.sample()
         self._memory_pressure = host.memory_pressure
         self._swap_used_mb = host.swap_used_mb
-        if self._state != "ready" or self._engine is None or not self._child_running():
+        if (
+            not self._lifecycle.in_state(NodeState.READY)
+            or self._engine is None
+            or not self._child_running()
+        ):
             self._engine_slots = None
             self._foreign_in_flight = 0
             return
@@ -572,16 +588,13 @@ class NodeService:
 
     def _refuse_unless_free_for(self, holder: str) -> None:
         """Refuse a switch or vacate while another holder holds the node or a move is running."""
-        if self._holder is not None and self._holder != holder:
-            raise NodeError(409, "held_by_other", f"node is held by {self._holder!r}")
+        current = self._lifecycle.holder
+        if current is not None and current.name != holder:
+            raise NodeError(409, "held_by_other", f"node is held by {current.name!r}")
         if self._revert_token is not None:
             raise NodeError(409, "transition_in_progress", "a revert to the default is pending")
-        if self._state not in ("ready", "vacant", "error") or self._lock.locked():
+        if self._lifecycle.state not in SETTLED_STATES or self._lock.locked():
             raise NodeError(409, "transition_in_progress", "a transition is in progress")
-
-    def _clear_holder(self) -> None:
-        self._holder = None
-        self._holder_expires = None
 
     def _cut_relays(self, reason: str) -> None:
         relays = [relay for relay in self._relays if not relay.done()]
@@ -612,8 +625,8 @@ class NodeService:
         """
         if not self._child_running():
             self._generation += 1
-        self._holder_expires = None
-        self._state = "releasing"
+        self._lifecycle.disarm()
+        self._lifecycle.move_to(NodeState.RELEASING)
         token = object()
         self._revert_token = token
         engine, model_id = self._default_pair()
@@ -648,27 +661,27 @@ class NodeService:
         async with self._lock:
             try:
                 if self._other_revert_pending(revert):
-                    self._state = "releasing"
+                    self._lifecycle.move_to(NodeState.RELEASING)
                 elif self._serving(engine, model.id):
-                    self._state = "ready"
+                    self._lifecycle.move_to(NodeState.READY)
                 else:
                     await self._switch_locked(engine, model, drain_s, warm_s, revert)
-                if self._state == "ready" and self._other_revert_pending(revert):
-                    self._state = "releasing"
+                if self._lifecycle.in_state(NodeState.READY) and self._other_revert_pending(revert):
+                    self._lifecycle.move_to(NodeState.RELEASING)
                 if (
                     holder is not None
                     and ttl is not None
-                    and self._holder == holder
-                    and self._state == "ready"
+                    and self._lifecycle.held_by(holder)
+                    and self._lifecycle.in_state(NodeState.READY)
                 ):
-                    self._holder_expires = self._now() + ttl
+                    self._lifecycle.arm(self._now() + ttl)
                 if (
                     revert is not None
                     and self._revert_token is revert
-                    and self._state == "ready"
+                    and self._lifecycle.in_state(NodeState.READY)
                     and self._serving(engine, model.id)
                 ):
-                    self._clear_holder()
+                    self._lifecycle.clear_holder()
             finally:
                 if self._revert_token is revert:
                     self._revert_token = None
@@ -680,11 +693,11 @@ class NodeService:
         async with self._lock:
             try:
                 if self._other_revert_pending(None):
-                    self._state = "releasing"
+                    self._lifecycle.move_to(NodeState.RELEASING)
                 elif await self._drain_or_abandon_locked(drain_s, "vacate", None):
                     await self._vacate_locked()
-                if self._holder == holder and self._state == "vacant":
-                    self._holder_expires = self._now() + ttl
+                if self._lifecycle.held_by(holder) and self._lifecycle.in_state(NodeState.VACANT):
+                    self._lifecycle.arm(self._now() + ttl)
             finally:
                 self._rearm_holder_after_failure()
                 self._clear_stage()
@@ -702,9 +715,9 @@ class NodeService:
             self._stop_failed(exc)
             return
         if self._other_revert_pending(None):
-            self._state = "releasing"
+            self._lifecycle.move_to(NodeState.RELEASING)
             return
-        self._state = "vacant"
+        self._lifecycle.move_to(NodeState.VACANT)
 
     async def _abandon_revert(self, token: object) -> None:
         async with self._lock:
@@ -713,8 +726,8 @@ class NodeService:
             except ProcessError as exc:
                 self._stop_failed(exc)
             else:
-                self._clear_holder()
-                self._state = "error"
+                self._lifecycle.clear_holder()
+                self._lifecycle.move_to(NodeState.ERROR)
             finally:
                 if self._revert_token is token:
                     self._revert_token = None
@@ -723,9 +736,9 @@ class NodeService:
 
     def _rearm_holder_after_failure(self) -> None:
         """A holder kept in error gets a fresh TTL, so its expiry retries the return to default."""
-        if self._state == "error" and self._holder is not None:
-            self._holder_expires = self._now() + timedelta(
-                seconds=self._config.policy.default_holder_ttl_s
+        if self._lifecycle.in_state(NodeState.ERROR) and self._lifecycle.holder is not None:
+            self._lifecycle.arm(
+                self._now() + timedelta(seconds=self._config.policy.default_holder_ttl_s)
             )
 
     async def _switch_locked(
@@ -748,18 +761,18 @@ class NodeService:
         except ProcessError as exc:
             LOG.warning("%s abandoned: %s", move, exc)
             if self._other_revert_pending(revert):
-                self._state = "releasing"
+                self._lifecycle.move_to(NodeState.RELEASING)
                 return False
             if self._serving(*self._default_pair()):
-                self._clear_holder()
-                self._state = "ready"
+                self._lifecycle.clear_holder()
+                self._lifecycle.move_to(NodeState.READY)
             else:
-                self._state = "error"
+                self._lifecycle.move_to(NodeState.ERROR)
                 if self._revert_token is None or self._revert_token is revert:
                     self._schedule_revert()
             return False
         if self._other_revert_pending(revert):
-            self._state = "releasing"
+            self._lifecycle.move_to(NodeState.RELEASING)
             return False
         return True
 
@@ -768,7 +781,7 @@ class NodeService:
 
         At the deadline the requests still in flight are cut, so none outlives the drain.
         """
-        self._state = "draining"
+        self._lifecycle.move_to(NodeState.DRAINING)
         self._set_stage("drain")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
@@ -790,7 +803,7 @@ class NodeService:
         revert: object | None = None,
         crash_recovery: bool = False,
     ) -> None:
-        self._state = "switching"
+        self._lifecycle.move_to(NodeState.SWITCHING)
         target_engine = self._config.managed_engine(engine)
         if (
             not crash_recovery
@@ -815,7 +828,7 @@ class NodeService:
                 return
             self._model = model.id
             self._backoff.reset()
-            self._state = "ready"
+            self._lifecycle.move_to(NodeState.READY)
             return
 
         try:
@@ -824,7 +837,7 @@ class NodeService:
             self._stop_failed(exc)
             return
         if self._other_revert_pending(revert):
-            self._state = "releasing"
+            self._lifecycle.move_to(NodeState.RELEASING)
             return
         try:
             await self._start_locked(engine, model, warm_s)
@@ -834,12 +847,12 @@ class NodeService:
                 str(exc), failed=(engine, model.id), crash_recovery=crash_recovery
             )
             return
-        self._state = "ready"
+        self._lifecycle.move_to(NodeState.READY)
 
     def _stop_failed(self, exc: ProcessError) -> None:
         """The old child may still run, so keep the holder and stop here in error."""
         LOG.error("stopping the engine failed: %s", exc)
-        self._state = "error"
+        self._lifecycle.move_to(NodeState.ERROR)
         self._rearm_holder_after_failure()
 
     async def _load_router_model_locked(
@@ -953,8 +966,8 @@ class NodeService:
             else:
                 self._model = model.id
                 self._backoff.reset()
-                self._clear_holder()
-                self._state = "ready"
+                self._lifecycle.clear_holder()
+                self._lifecycle.move_to(NodeState.READY)
                 return
         try:
             await self._stop_child_locked()
@@ -962,8 +975,8 @@ class NodeService:
             self._stop_failed(exc)
             return
         if model is None:
-            self._clear_holder()
-            self._state = "error"
+            self._lifecycle.clear_holder()
+            self._lifecycle.move_to(NodeState.ERROR)
             return
         if failed == default:
             self._default_unavailable(crash_recovery)
@@ -981,15 +994,15 @@ class NodeService:
             LOG.error("%s; default revert failed: %s", reason, exc)
             self._default_unavailable(crash_recovery)
             return
-        self._clear_holder()
-        self._state = "ready"
+        self._lifecycle.clear_holder()
+        self._lifecycle.move_to(NodeState.READY)
 
     def _default_unavailable(self, crash_recovery: bool) -> None:
         """The default cannot start. Crash recovery drops the holder. Any other failure keeps it,
         re-arms its TTL, and leaves the node in error, so the expiry retries the default."""
         if crash_recovery:
-            self._clear_holder()
-        self._state = "error"
+            self._lifecycle.clear_holder()
+        self._lifecycle.move_to(NodeState.ERROR)
         self._rearm_holder_after_failure()
 
     # ----- internals: crash supervision ------------------------------------------------
@@ -1010,19 +1023,19 @@ class NodeService:
             self._generation += 1
             expected = self._generation
             self._clear_engine_locked()
-            self._state = "error"
+            self._lifecycle.move_to(NodeState.ERROR)
             try:
                 await child.cleanup_group()
             except ProcessError as exc:
                 self._child = child
                 self._stop_failed(exc)
-                failed_held_cleanup = self._holder is not None
+                failed_held_cleanup = self._lifecycle.holder is not None
         if failed_held_cleanup:
             await self.refresh_catalog(announce_change=True)
             return
         await asyncio.sleep(self._backoff.next_delay())
         async with self._lock:
-            if expected != self._generation or self._state != "error":
+            if expected != self._generation or not self._lifecycle.in_state(NodeState.ERROR):
                 return
             engine, model_id = self._default_pair()
             model = self._catalog.find(engine, model_id)
@@ -1032,7 +1045,7 @@ class NodeService:
                 except ProcessError as exc:
                     self._stop_failed(exc)
                 else:
-                    self._clear_holder()
+                    self._lifecycle.clear_holder()
             else:
                 await self._activate_locked(
                     engine,
@@ -1041,8 +1054,8 @@ class NodeService:
                     crash_recovery=True,
                 )
                 if self._serving(engine, model_id):
-                    self._clear_holder()
-                if self._state == "ready" and self._other_revert_pending(None):
-                    self._state = "releasing"
+                    self._lifecycle.clear_holder()
+                if self._lifecycle.in_state(NodeState.READY) and self._other_revert_pending(None):
+                    self._lifecycle.move_to(NodeState.RELEASING)
                 self._clear_stage()
         await self.refresh_catalog(announce_change=True)
