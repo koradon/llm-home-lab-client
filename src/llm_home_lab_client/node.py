@@ -31,7 +31,14 @@ from llm_home_lab_client.catalog import (
 )
 from llm_home_lab_client.config import EngineConfig, NodeConfig
 from llm_home_lab_client.contract import timing_ceilings
-from llm_home_lab_client.process import POLL_S, Backoff, ManagedProcess, ProcessError, fetch_json
+from llm_home_lab_client.process import (
+    POLL_S,
+    Backoff,
+    ManagedProcess,
+    ProcessError,
+    child_environment,
+    fetch_json,
+)
 from llm_home_lab_client.telemetry import HostTelemetry
 
 LOG = logging.getLogger(__name__)
@@ -858,7 +865,7 @@ class NodeService:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + warm_s
         self._generation += 1
-        child = ManagedProcess(argv, port=port)
+        child = ManagedProcess(argv, port=port, env=child_environment(self._config.token_env))
         self._child = child
         self._set_stage("load")
         await child.start()

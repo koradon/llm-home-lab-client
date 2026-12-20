@@ -1,15 +1,20 @@
 import asyncio
-import sys
 from collections.abc import Sequence
+from pathlib import Path
 
-from llm_home_lab_client.brew import run_brew_update
-from llm_home_lab_client.process import CommandResult, CommandRunner
+import pytest
+
+from llm_home_lab_client.brew import run_brew_upgrade
+from llm_home_lab_client.process import CommandResult, CommandRunner, run_command
 from llm_home_lab_client.telemetry import (
     HostTelemetry,
     parse_memory_pressure,
     parse_swap_used_mb,
     read_hardware,
 )
+from tests.support import install_fake_brew
+
+UPDATE_TAKES_S = 0.2
 
 
 def _recording_brew(
@@ -19,32 +24,39 @@ def _recording_brew(
 
     async def runner(argv: Sequence[str], timeout_s: float) -> CommandResult:
         calls.append((tuple(argv), timeout_s))
+        if argv[1] == "update":
+            await asyncio.sleep(UPDATE_TAKES_S)
         return result
 
     return calls, runner
 
 
-def test_brew_update_runs_bounded_and_reports_ok() -> None:
+def test_brew_upgrade_runs_within_one_timeout_and_reports_ok() -> None:
     calls, runner = _recording_brew(CommandResult(returncode=0, stdout="", timed_out=False))
 
-    outcome = asyncio.run(run_brew_update(120.0, runner=runner))
+    outcome = asyncio.run(run_brew_upgrade(["llama.cpp"], 120.0, runner=runner))
 
+    (_, update_timeout), (_, upgrade_timeout) = calls
     assert outcome == "ok"
-    assert calls == [(("sh", "-c", "brew update && brew upgrade"), 120.0)]
+    assert 119.0 < update_timeout <= 120.0
+    assert 119.0 - UPDATE_TAKES_S < upgrade_timeout <= 120.0 - UPDATE_TAKES_S
 
 
-def test_brew_update_reports_failure_without_raising() -> None:
-    _, runner = _recording_brew(CommandResult(returncode=1, stdout="boom", timed_out=False))
+def test_brew_upgrade_reports_failure_without_raising() -> None:
+    calls, runner = _recording_brew(CommandResult(returncode=1, stdout="boom", timed_out=False))
 
-    outcome = asyncio.run(run_brew_update(120.0, runner=runner))
+    outcome = asyncio.run(run_brew_upgrade(["llama.cpp"], 120.0, runner=runner))
 
     assert outcome == "failed"
+    assert [argv for argv, _ in calls] == [("brew", "update")]
 
 
-def test_brew_update_real_timeout_is_reported_as_timeout() -> None:
-    argv = (sys.executable, "-c", "import time; time.sleep(60)")
+def test_brew_upgrade_real_timeout_is_reported_as_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_brew(tmp_path, monkeypatch, sleep_s=60)
 
-    outcome = asyncio.run(run_brew_update(0.3, argv=argv))
+    outcome = asyncio.run(run_brew_upgrade(["llama.cpp"], 0.3, runner=run_command))
 
     assert outcome == "timeout"
 

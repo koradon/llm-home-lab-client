@@ -8,7 +8,7 @@ import json
 import os
 import signal
 import subprocess
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -93,14 +93,29 @@ async def kill_group(proc: asyncio.subprocess.Process, grace_s: float) -> None:
         raise
 
 
-async def run_command(argv: Sequence[str], timeout_s: float) -> CommandResult:
-    """Run a bounded command in its own process group; a timeout kills the whole group."""
+def child_environment(*hidden: str) -> dict[str, str]:
+    """Return this process's environment without the ``hidden`` variables, for a child.
+
+    The node reads its bearer token from its own environment; children started with this
+    environment, such as the engine or brew, never see it.
+    """
+    return {name: value for name, value in os.environ.items() if name not in hidden}
+
+
+async def run_command(
+    argv: Sequence[str], timeout_s: float, *, env: Mapping[str, str] | None = None
+) -> CommandResult:
+    """Run a bounded command in its own process group; a timeout kills the whole group.
+
+    ``env`` replaces the inherited environment when given.
+    """
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         start_new_session=True,
+        env=env,
     )
     try:
         output, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
@@ -159,18 +174,23 @@ async def fetch_json(session: aiohttp.ClientSession, url: str) -> Any | None:
 
 
 class ManagedProcess:
-    """One engine child started in its own session and stopped as a whole process group."""
+    """One engine child started in its own session and stopped as a whole process group.
+
+    ``env`` replaces the inherited environment when given.
+    """
 
     def __init__(
         self,
         argv: Sequence[str],
         *,
         port: int,
+        env: Mapping[str, str] | None = None,
         stop_grace_s: float = 10.0,
         port_wait_s: float = 30.0,
     ) -> None:
         self._argv = tuple(argv)
         self._port = port
+        self._env = dict(env) if env is not None else None
         self._stop_grace_s = stop_grace_s
         self._port_wait_s = port_wait_s
         self._proc: asyncio.subprocess.Process | None = None
@@ -186,7 +206,7 @@ class ManagedProcess:
         await wait_port_free(self._port, 0.0)
         try:
             self._proc = await asyncio.create_subprocess_exec(
-                *self._argv, stdin=subprocess.DEVNULL, start_new_session=True
+                *self._argv, stdin=subprocess.DEVNULL, start_new_session=True, env=self._env
             )
         except OSError as exc:
             raise ProcessError(f"cannot start {self._argv[0]}: {exc}") from exc

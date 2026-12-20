@@ -1,16 +1,20 @@
-"""Builders shared by the node tests: config over fake engines, catalog files, clock, node."""
+"""Builders shared by the node tests: config over fake engines, fake brew, catalog, clock, node."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
 import socket
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import aiohttp
+import pytest
 
 from llm_home_lab_client.config import EngineConfig, NodeConfig, Paths, Policy
 from llm_home_lab_client.node import ChangeCallback, NodeService
@@ -18,6 +22,7 @@ from llm_home_lab_client.process import Backoff, CommandResult
 from llm_home_lab_client.telemetry import HostTelemetry
 
 FAKE_ENGINE = Path(__file__).resolve().parent / "fakes" / "fake_engine.py"
+FAKE_BREW = Path(__file__).resolve().parent / "fakes" / "fake_brew.py"
 DEFAULT_MODEL = "gemma-4-e4b"
 SECOND_MODEL = "second-model"
 SLOW_MODEL = "slow-model"
@@ -77,6 +82,28 @@ def free_port() -> int:
         sock.bind(("127.0.0.1", 0))
         port: int = sock.getsockname()[1]
         return port
+
+
+def install_fake_brew(root: Path, monkeypatch: pytest.MonkeyPatch, *, sleep_s: float = 0.0) -> Path:
+    """Put a fake ``brew`` first on PATH and return the log it appends each call to."""
+    bin_dir = root / "fake-bin"
+    bin_dir.mkdir()
+    log = root / "brew-calls.jsonl"
+    brew = bin_dir / "brew"
+    brew.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_BREW}" "{log}" {sleep_s} "$@"\n',
+        encoding="utf-8",
+    )
+    brew.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return log
+
+
+def brew_calls(log: Path) -> list[dict[str, Any]]:
+    """The calls the fake brew logged, in order: ``args`` and environment names ``env``."""
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
 def write_catalog(root: Path) -> Paths:

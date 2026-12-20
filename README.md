@@ -8,7 +8,7 @@ Node-side client for the llm-home-lab OpenAPI v1 contract.
   - proxy on `proxy.listen_host:proxy.listen_port` (`0.0.0.0:8081` in the example): public `/health`, and the node operations and engine passthrough behind one shared bearer token;
   - catalog and passive telemetry: scans `models.ini`, the GGUF cache, the Hugging Face cache, and splash's `/ready` and `/status`; reads memory pressure, swap, and slot counts without blocking requests;
   - announce client: `POST /v1/nodes/announce` to the gateway at start and on each catalog change;
-  - a bounded `brew update && brew upgrade` at service start.
+  - at service start, a bounded `brew upgrade` of only the formulae `node.brew_upgrade` names, off unless it names one.
 - `node.toml` is a documentation example. Every host, path and command in it is a placeholder. The bearer token is not stored in it: `node.token_env` names the environment variable that holds it.
 
 ## When the node needs a token
@@ -20,6 +20,16 @@ The node refuses to start without a bearer token when `proxy.listen_host` is not
 - set `allow_unauthenticated = true` in `[proxy]` to accept requests without a token on any address.
 
 `allow_unauthenticated` defaults to `false` and takes only a TOML boolean. When the node runs without a token, every node operation and the engine passthrough are open to anyone who reaches the listen address, and the node logs a `WARNING` at start saying so. Without a token, it also announces itself to the gateway with no `Authorization` header.
+
+## Upgrading formulae at start
+
+The node runs no `brew` command unless `node.brew_upgrade` names formulae. With a list such as `brew_upgrade = ["llama.cpp"]`, it runs `brew update`, then `brew upgrade --formula llama.cpp`, before it starts the default engine:
+
+- `brew_timeout_s` bounds the two commands together. When it runs out, the node stops brew's whole process group and starts the engine anyway, as it does when brew fails.
+- Homebrew may also upgrade what the named formulae depend on, and their outdated dependents, as `brew upgrade --help` describes.
+- Each name starts with a letter or digit and holds only letters, digits and `@ + . _ / -`, so a tap-qualified name such as `homebrew/core/llama.cpp` works. Any other name, or a value that is not a list, stops the node at start with an error.
+
+The engine, brew and the host commands the node runs, such as `sysctl`, get the node's environment without the variable `node.token_env` names, so none of them sees the bearer token.
 
 ## Lending a node with no engine running
 
@@ -57,4 +67,4 @@ Checks:
     uv run ruff check .
     uv run mypy
 
-Tests use process fakes (`tests/fakes/fake_engine.py`) in place of llama-server and splash. They never launch a real engine, splash, brew, or the production orchestrator.
+Tests use process fakes (`tests/fakes/fake_engine.py`, `tests/fakes/fake_brew.py`) in place of llama-server, splash and brew. They never launch a real engine, splash, brew, or the production orchestrator.
