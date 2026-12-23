@@ -21,6 +21,16 @@ The node refuses to start without a bearer token when `proxy.listen_host` is not
 
 `allow_unauthenticated` defaults to `false` and takes only a TOML boolean. When the node runs without a token, every node operation and the engine passthrough are open to anyone who reaches the listen address, and the node logs a `WARNING` at start saying so. Without a token, it also announces itself to the gateway with no `Authorization` header.
 
+## Generating the token
+
+`just node-token` writes a random token to `~/.config/llm-home-lab-client/node.token` with mode 600. It prints the file's path, never the token. When the file is already there, it fails and leaves it as it is.
+
+The node reads the token only from its environment, so pass the file's value when you start it:
+
+    LLM_HOME_LAB_TOKEN="$(cat ~/.config/llm-home-lab-client/node.token)" uv run llm-home-lab-node --config /path/to/node.toml
+
+The gateway needs the same value in its `LLM_HOME_LAB_NODE_TOKEN`. Generate the token once and copy it to the gateway and every node; a token generated separately on each does not match.
+
 ## Upgrading formulae at start
 
 The node runs no `brew` command unless `node.brew_upgrade` names formulae. With a list such as `brew_upgrade = ["llama.cpp"]`, it runs `brew update`, then `brew upgrade --formula llama.cpp`, before it starts the default engine:
