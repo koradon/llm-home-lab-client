@@ -1,7 +1,8 @@
 """Scan which models each engine can serve.
 
 llama.cpp models come from ``models.ini`` and the GGUF cache. Splash models come from the local
-Hugging Face cache, and splash's own ``/ready`` and ``/status`` say which model is loaded.
+Hugging Face cache, and splash's own ``/ready`` and ``/status`` say which model is loaded. Each
+splash launch profile is a model of its own beside the base model it runs.
 Scanning never starts an engine. ``build_catalog`` reads the files in a worker thread, so a slow
 or stalled disk holds only that thread and the node keeps answering requests meanwhile.
 """
@@ -23,11 +24,17 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from llm_home_lab_client.config import MANAGED_KIND, NodeConfig, Paths
+from llm_home_lab_client.config import (
+    MANAGED_KIND,
+    SPLASH_ENGINE,
+    EngineConfig,
+    NodeConfig,
+    Paths,
+    SplashProfile,
+)
 from llm_home_lab_client.process import fetch_json, probe_status
 
 LLAMA_ENGINE = "llama-cpp"
-SPLASH_ENGINE = "splash"
 DEFAULT_CONTEXT_WINDOW = 4096
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSIONS = frozenset({2, 3})
@@ -527,6 +534,72 @@ def scan_splash(
     return tuple(models)
 
 
+def _splash_profile_model(
+    profile: SplashProfile,
+    base: Model | None,
+    loaded_model: str | None,
+    live_context_window: int | None,
+) -> Model:
+    is_hot = loaded_model == profile.id
+    files_present = all(_checked(Path.is_file, path) for path in profile.required_files)
+    return Model(
+        id=profile.id,
+        presence="hot" if is_hot else "cold",
+        weights_present=base is not None and base.weights_present and files_present,
+        aliases=(),
+        context_window=(
+            live_context_window
+            if is_hot and live_context_window is not None
+            else _configured_splash_context(profile.command)
+        ),
+        parallel=1,
+        tool_calling=base is not None and base.tool_calling,
+        estimated_ram_gb=base.estimated_ram_gb if base is not None else 0.0,
+        ram_measured=False,
+        model_path=profile.base_model,
+    )
+
+
+def _scan_splash_engine(
+    hf_cache: Path, engine: EngineConfig, loaded_model: str | None, live_context_window: int | None
+) -> tuple[Model, ...]:
+    """List the installed Splash models, then the engine's launch profiles."""
+    installed = scan_splash(
+        hf_cache,
+        loaded_model,
+        default_context_window=_configured_splash_context(engine.command),
+        live_context_window=live_context_window,
+    )
+    by_id = {model.id: model for model in installed}
+    taken = by_id.keys() | {alias for model in installed for alias in model.aliases}
+    profiles: list[Model] = []
+    for profile in engine.profiles:
+        if profile.id in taken:
+            LOG.error("splash profile %s is skipped: an installed model has that name", profile.id)
+        elif _binary_available(profile.command):
+            profiles.append(
+                _splash_profile_model(
+                    profile, by_id.get(profile.base_model), loaded_model, live_context_window
+                )
+            )
+    return (*installed, *profiles)
+
+
+def _loaded_splash_model(
+    engine: EngineConfig, status: SplashStatus, active_model: str | None
+) -> str | None:
+    """Name the loaded model: the one the node launched, else the one ``/status`` reports.
+
+    ``/status`` gives the base model's ID for every profile too, so a base model that has
+    profiles counts as loaded only when the node launched it.
+    """
+    if active_model is not None:
+        return active_model
+    if any(profile.base_model == status.model for profile in engine.profiles):
+        return None
+    return status.model
+
+
 async def fetch_splash_status(session: aiohttp.ClientSession, base_url: str) -> SplashStatus:
     """Ask splash whether it is ready and which model its ``/status`` reports as loaded."""
     ready = await probe_status(session, f"{base_url}/ready") == 200
@@ -566,13 +639,14 @@ async def build_catalog(
                 engines[name] = ()
                 continue
             status = await fetch_splash_status(session, f"http://127.0.0.1:{engine.port}")
-            loaded = active_model if active_engine == name else status.model
             engines[name] = await asyncio.to_thread(
-                scan_splash,
+                _scan_splash_engine,
                 config.paths.hf_cache,
-                loaded,
-                default_context_window=_configured_splash_context(engine.command),
-                live_context_window=status.maximum_context_tokens,
+                engine,
+                _loaded_splash_model(
+                    engine, status, active_model if active_engine == name else None
+                ),
+                status.maximum_context_tokens,
             )
         else:
             engines[name] = ()

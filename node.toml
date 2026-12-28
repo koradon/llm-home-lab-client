@@ -57,6 +57,16 @@ listen = "http://node-a.example:18081"
 ready_path = "/ready"
 command = ["splash-server", "--host", "127.0.0.1", "--port", "{port}", "--model", "{model}"]
 
+# Optional: a second way to launch an installed Splash model, offered as a model of its own under
+# the table's ID. base_model is the installed model's ID as GET /v1/node/capabilities lists it. In
+# command, {model} is the profile's ID and {model_path} is base_model. --max-context sets the
+# profile's context window. The profile can be switched to only while the base model's weights and
+# every file in required_files are there. A leading ~ is expanded in required_files, not in command.
+# [engines.splash.profiles.example-model-loop]
+# base_model = "example-org/example-model-GGUF:Q4"
+# command = ["splash-server", "--host", "127.0.0.1", "--port", "{port}", "--model", "{model_path}", "--served-model-name", "{model}", "--loop-adapter", "/path/to/adapter", "--max-context", "128K", "--cache-dir", "/path/to/profile-cache"]
+# required_files = ["/path/to/adapter/loop_adapter_mlx.json", "/path/to/adapter/loop_adapter_mlx.safetensors"]
+
 [engines.external]
 kind = "observed"
 listen = "http://node-a.example:18000"

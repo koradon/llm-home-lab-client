@@ -83,6 +83,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--ready-after", type=float, default=0.0)
     parser.add_argument("--slow-model", default=None)
     parser.add_argument("--status-model", default=None)
+    parser.add_argument("--status-context", type=int, default=None)
     parser.add_argument("--grandchild-pid-file", default=None)
     parser.add_argument("--grandchild-serves", action="store_true")
     parser.add_argument("--ignore-term", action="store_true")
@@ -234,7 +235,10 @@ def _make_handler(
                 ready = is_ready()
                 self._send(200 if ready else 503, {"status": "ok" if ready else "loading"})
             elif path == "/status":
-                self._send(200, {"model": args.status_model})
+                self._send(
+                    200,
+                    {"model": args.status_model, "maximum_context_tokens": args.status_context},
+                )
             elif path == "/models" and router is not None:
                 self._send(200, router.models_payload())
             elif path == "/slots":
