@@ -54,7 +54,7 @@ A `[engines.splash.profiles.<id>]` table in `node.toml` offers a second way to l
 - The catalog lists the profile under its own ID, without aliases. Its context window is the command's `--max-context`, and Splash's `maximum_context_tokens` while the profile is loaded.
 - `weights_present` is true only when the base model's weights and every file in `required_files` are there. Otherwise a switch to the profile answers 412.
 - A switch between the base model and a profile, or between two profiles, stops the Splash process and starts the other command. A profile that fails to start returns the node to the default engine and model.
-- Splash's `/status` reports the base model's ID for every profile, so the node goes by what it launched: `active_model` is the profile's ID, and the base model reads `cold` while a profile runs. A base model that has profiles reads `hot` only when the node itself launched it.
+- Splash's `/status` reports the base model's ID for every profile, so the node goes by what it launched: `active_model` is the profile's ID, and the base model reads `cold` while a profile runs. A base model whose profile is listed reads `hot` only when the node itself launched it.
 - A profile whose ID is already the ID or an alias of an installed Splash model is skipped with an error in the log, and one whose command names a missing binary is left out. A malformed profile stops the node at start with an error.
 
 Without profiles, the node offers and launches Splash models with the engine's one command.

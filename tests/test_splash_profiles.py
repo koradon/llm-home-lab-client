@@ -38,17 +38,19 @@ PROFILE_WINDOW = 855232
 FAKE_SPLASH = (sys.executable, str(FAKE_ENGINE), "--port", "{port}", "--ready-path", "/ready")
 
 
-def _install_base(root: Path) -> tuple[Path, Path]:
-    """Lay out the base model as Splash installs it. Return the Hub cache and the weights file."""
+def _install(root: Path, model: str = BASE, family: str = "Qwen4-35B-A3B") -> tuple[Path, Path]:
+    """Lay out a model as Splash installs it. Return the Hub cache and the weights file."""
     hub = root / "home" / ".cache" / "huggingface" / "hub"
-    weights = hub / "models--unsloth--Qwen4-35B-A3B-GGUF" / "snapshots" / "rev1" / "part1.gguf"
+    repo = "models--" + model.partition(":")[0].replace("/", "--")
+    weights = hub / repo / "snapshots" / "rev1" / "part1.gguf"
     weights.parent.mkdir(parents=True)
     weights.write_bytes(b"q" * 64)
-    record = root / "home/Library/Application Support/Splash/models/.resolved/abc123/model.json"
+    resolved = root / "home/Library/Application Support/Splash/models/.resolved"
+    record = resolved / repo / "model.json"
     record.parent.mkdir(parents=True)
     files = {"target/part1.gguf": {"bytes": 21474836480, "path": str(weights)}}
     record.write_text(
-        json.dumps({"family": "Qwen4-35B-A3B", "model": BASE, "files": files}), encoding="utf-8"
+        json.dumps({"family": family, "model": model, "files": files}), encoding="utf-8"
     )
     return hub, weights
 
@@ -105,7 +107,7 @@ async def _scan(
 def test_a_profile_is_a_model_of_its_own_and_leaves_the_base_entry_as_it_was(
     tmp_path: Path,
 ) -> None:
-    hub, _ = _install_base(tmp_path)
+    hub, _ = _install(tmp_path)
     adapter = _install_adapter(tmp_path)
     without = _splash_config(tmp_path, hub, ())
     with_profile = _splash_config(tmp_path, hub, (_profile(adapter),))
@@ -135,7 +137,7 @@ def test_a_profile_is_a_model_of_its_own_and_leaves_the_base_entry_as_it_was(
 def test_a_profile_missing_any_of_its_files_has_no_weights_and_refuses_a_switch(
     tmp_path: Path, missing: str
 ) -> None:
-    hub, weights = _install_base(tmp_path)
+    hub, weights = _install(tmp_path)
     adapter = _install_adapter(tmp_path)
     config = _splash_config(tmp_path, hub, (_profile(adapter),))
     (weights if missing == "base weights" else adapter[1]).unlink()
@@ -154,7 +156,7 @@ def test_a_profile_missing_any_of_its_files_has_no_weights_and_refuses_a_switch(
 
 
 def test_a_profile_whose_base_model_is_not_installed_has_no_weights(tmp_path: Path) -> None:
-    hub, _ = _install_base(tmp_path)
+    hub, _ = _install(tmp_path)
     profile = replace(_profile(), base_model="unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL")
     config = _splash_config(tmp_path, hub, (profile,))
 
@@ -167,7 +169,7 @@ def test_a_profile_whose_base_model_is_not_installed_has_no_weights(tmp_path: Pa
 
 @pytest.mark.parametrize("name", [BASE, BASE_ALIAS])
 def test_a_profile_cannot_take_the_name_of_an_installed_model(tmp_path: Path, name: str) -> None:
-    hub, _ = _install_base(tmp_path)
+    hub, _ = _install(tmp_path)
     config = _splash_config(tmp_path, hub, (_profile(profile_id=name),))
 
     catalog = asyncio.run(_scan(config))
@@ -175,8 +177,8 @@ def test_a_profile_cannot_take_the_name_of_an_installed_model(tmp_path: Path, na
     assert [model.id for model in catalog.engines["splash"]] == [BASE]
 
 
-def test_a_splash_the_node_did_not_launch_makes_no_variant_hot(tmp_path: Path) -> None:
-    hub, _ = _install_base(tmp_path)
+def _scan_beside_a_foreign_splash(root: Path, hub: Path, profile: SplashProfile) -> Catalog:
+    """Scan while a Splash the node did not launch answers ``/status`` with the base model's ID."""
     app = web.Application()
 
     async def ready(request: web.Request) -> web.Response:
@@ -190,13 +192,37 @@ def test_a_splash_the_node_did_not_launch_makes_no_variant_hot(tmp_path: Path) -
 
     async def scenario() -> Catalog:
         async with TestServer(app) as server:
-            return await _scan(_splash_config(tmp_path, hub, (_profile(),), port=server.port))
+            return await _scan(_splash_config(root, hub, (profile,), port=server.port))
 
-    catalog = asyncio.run(scenario())
+    return asyncio.run(scenario())
+
+
+def test_a_splash_the_node_did_not_launch_makes_no_variant_hot(tmp_path: Path) -> None:
+    hub, _ = _install(tmp_path)
+
+    catalog = _scan_beside_a_foreign_splash(tmp_path, hub, _profile())
 
     assert [(m.id, m.presence, m.context_window) for m in catalog.engines["splash"]] == [
         (BASE, "cold", BASE_WINDOW),
         (PROFILE, "cold", PROFILE_WINDOW),
+    ]
+
+
+@pytest.mark.parametrize("skipped_for", ["a taken name", "a missing binary"])
+def test_a_skipped_profile_leaves_its_base_model_to_splash_status(
+    tmp_path: Path, skipped_for: str
+) -> None:
+    hub, _ = _install(tmp_path)
+    profile = (
+        _profile(profile_id=BASE_ALIAS)
+        if skipped_for == "a taken name"
+        else replace(_profile(), command=(str(tmp_path / "missing-splash"), "serve"))
+    )
+
+    catalog = _scan_beside_a_foreign_splash(tmp_path, hub, profile)
+
+    assert [(m.id, m.presence, m.context_window) for m in catalog.engines["splash"]] == [
+        (BASE, "hot", PROFILE_WINDOW)
     ]
 
 
@@ -217,7 +243,7 @@ def test_switching_between_the_base_model_and_a_profile_restarts_splash_with_its
 ) -> None:
     # Each command makes the fake report its own live window, so the window shows which one runs.
     # The fake takes no --max-context, so a window of 4096, the node's fallback, means "not loaded".
-    hub, _ = _install_base(tmp_path)
+    hub, _ = _install(tmp_path)
     reports_base = (*FAKE_SPLASH, "--status-model", "{model_path}", "--status-context")
     profile = replace(_profile(), command=(*reports_base, str(PROFILE_WINDOW)))
     config = _splash_config(tmp_path, hub, (profile,), command=(*reports_base, str(BASE_WINDOW)))
@@ -250,10 +276,39 @@ def test_switching_between_the_base_model_and_a_profile_restarts_splash_with_its
     ]
 
 
+def test_an_installed_model_sharing_a_skipped_profiles_id_starts_with_the_engine_command(
+    tmp_path: Path,
+) -> None:
+    other = "unsloth/Qwen4-4B-GGUF:UD-Q4_K_M"
+    hub, _ = _install(tmp_path)
+    _install(tmp_path, other, "Qwen4-4B")
+    skipped = replace(
+        _profile(profile_id=other), command=(*FAKE_SPLASH, "--status-context", str(PROFILE_WINDOW))
+    )
+    config = _splash_config(
+        tmp_path,
+        hub,
+        (skipped,),
+        command=(*FAKE_SPLASH, "--status-context", str(BASE_WINDOW)),
+    )
+
+    async def scenario() -> tuple[dict[str, Any], Model | None]:
+        async with running_node(config) as node:
+            assert _switch(node, other) == 202
+            await settle(node)
+            return node.status(), node._catalog.find("splash", other)
+
+    status, model = asyncio.run(scenario())
+
+    assert status["active_model"] == other
+    assert model is not None
+    assert (model.presence, model.context_window) == ("hot", BASE_WINDOW)
+
+
 def test_a_profile_that_fails_to_start_returns_the_node_to_the_default_model(
     tmp_path: Path,
 ) -> None:
-    hub, _ = _install_base(tmp_path)
+    hub, _ = _install(tmp_path)
     failing = replace(
         _profile(), command=(*FAKE_SPLASH, "--ready-after", "60", "--exit-after", "0")
     )

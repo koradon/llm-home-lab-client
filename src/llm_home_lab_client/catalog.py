@@ -17,7 +17,7 @@ import logging
 import os
 import struct
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlparse
@@ -537,10 +537,10 @@ def scan_splash(
 def _splash_profile_model(
     profile: SplashProfile,
     base: Model | None,
-    loaded_model: str | None,
+    launched_model: str | None,
     live_context_window: int | None,
 ) -> Model:
-    is_hot = loaded_model == profile.id
+    is_hot = launched_model == profile.id
     files_present = all(_checked(Path.is_file, path) for path in profile.required_files)
     return Model(
         id=profile.id,
@@ -561,43 +561,44 @@ def _splash_profile_model(
 
 
 def _scan_splash_engine(
-    hf_cache: Path, engine: EngineConfig, loaded_model: str | None, live_context_window: int | None
+    hf_cache: Path, engine: EngineConfig, launched_model: str | None, status: SplashStatus
 ) -> tuple[Model, ...]:
-    """List the installed Splash models, then the engine's launch profiles."""
+    """List the installed Splash models, then the launch profiles the node can offer.
+
+    ``launched_model`` is the Splash model the node itself runs, if any. ``/status`` gives the base
+    model's ID for every profile too, so the base of an offered profile counts as loaded only when
+    the node launched it.
+    """
+    configured_window = _configured_splash_context(engine.command)
     installed = scan_splash(
         hf_cache,
-        loaded_model,
-        default_context_window=_configured_splash_context(engine.command),
-        live_context_window=live_context_window,
+        launched_model if launched_model is not None else status.model,
+        default_context_window=configured_window,
+        live_context_window=status.maximum_context_tokens,
     )
-    by_id = {model.id: model for model in installed}
-    taken = by_id.keys() | {alias for model in installed for alias in model.aliases}
-    profiles: list[Model] = []
+    taken = {name for model in installed for name in (model.id, *model.aliases)}
+    offered: list[SplashProfile] = []
     for profile in engine.profiles:
         if profile.id in taken:
             LOG.error("splash profile %s is skipped: an installed model has that name", profile.id)
         elif _binary_available(profile.command):
-            profiles.append(
-                _splash_profile_model(
-                    profile, by_id.get(profile.base_model), loaded_model, live_context_window
-                )
-            )
+            offered.append(profile)
+    if launched_model is None:
+        ambiguous = {profile.base_model for profile in offered}
+        installed = tuple(
+            replace(model, presence="cold", context_window=configured_window)
+            if model.id in ambiguous
+            else model
+            for model in installed
+        )
+    by_id = {model.id: model for model in installed}
+    profiles = (
+        _splash_profile_model(
+            profile, by_id.get(profile.base_model), launched_model, status.maximum_context_tokens
+        )
+        for profile in offered
+    )
     return (*installed, *profiles)
-
-
-def _loaded_splash_model(
-    engine: EngineConfig, status: SplashStatus, active_model: str | None
-) -> str | None:
-    """Name the loaded model: the one the node launched, else the one ``/status`` reports.
-
-    ``/status`` gives the base model's ID for every profile too, so a base model that has
-    profiles counts as loaded only when the node launched it.
-    """
-    if active_model is not None:
-        return active_model
-    if any(profile.base_model == status.model for profile in engine.profiles):
-        return None
-    return status.model
 
 
 async def fetch_splash_status(session: aiohttp.ClientSession, base_url: str) -> SplashStatus:
@@ -643,10 +644,8 @@ async def build_catalog(
                 _scan_splash_engine,
                 config.paths.hf_cache,
                 engine,
-                _loaded_splash_model(
-                    engine, status, active_model if active_engine == name else None
-                ),
-                status.maximum_context_tokens,
+                active_model if active_engine == name else None,
+                status,
             )
         else:
             engines[name] = ()

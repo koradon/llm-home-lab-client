@@ -62,10 +62,14 @@ class EngineConfig:
             raise ValueError(f"engine {self.name} listen URL has no port: {self.listen}")
         return port
 
-    def for_model(self, model_id: str) -> EngineConfig:
-        """Return the engine as launched for ``model_id``: a profile brings its own command."""
+    def for_model(self, model_id: str, model_path: str) -> EngineConfig:
+        """Return the engine as launched for a catalog model: a profile brings its own command.
+
+        The ID alone is not enough: an installed model that shares a skipped profile's ID keeps
+        the engine's command. Its ``model_path`` is its own ID, never the profile's base model.
+        """
         for profile in self.profiles:
-            if profile.id == model_id:
+            if profile.id == model_id and profile.base_model == model_path:
                 return replace(self, command=profile.command)
         return self
 

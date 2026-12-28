@@ -891,7 +891,7 @@ class NodeService:
             await asyncio.sleep(POLL_S)
 
     async def _start_locked(self, engine_name: str, model: Model, warm_s: float) -> None:
-        engine = self._config.managed_engine(engine_name).for_model(model.id)
+        engine = self._config.managed_engine(engine_name).for_model(model.id, model.model_path)
         try:
             argv = build_argv(engine, model)
             port = engine.port
