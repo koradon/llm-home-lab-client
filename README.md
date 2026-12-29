@@ -41,6 +41,24 @@ The node runs no `brew` command unless `node.brew_upgrade` names formulae. With 
 
 The engine, brew and the host commands the node runs, such as `sysctl`, get the node's environment without the variable `node.token_env` names, so none of them sees the bearer token.
 
+## Running one Splash model in several ways
+
+A `[engines.splash.profiles.<id>]` table in `node.toml` offers a second way to launch an installed Splash model, such as the same weights with a loop adapter, as a model of its own beside the ordinary one:
+
+    [engines.splash.profiles.example-model-loop]
+    base_model = "example-org/example-model-GGUF:Q4"
+    command = ["splash", "serve", "--model", "{model_path}", "--served-model-name", "{model}", "--port", "{port}", "--loop-adapter", "/path/to/adapter", "--max-context", "128K", "--cache-dir", "/path/to/profile-cache"]
+    required_files = ["/path/to/adapter/loop_adapter_mlx.safetensors"]
+
+- `base_model` is the installed model's ID as `GET /v1/node/capabilities` lists it. `command` takes the same placeholders as an engine's command: `{model}` is the profile's ID and `{model_path}` is `base_model`.
+- The catalog lists the profile under its own ID, without aliases. Its context window is the command's `--max-context`, and Splash's `maximum_context_tokens` while the profile is loaded.
+- `weights_present` is true only when the base model's weights and every file in `required_files` are there. Otherwise a switch to the profile answers 412.
+- A switch between the base model and a profile, or between two profiles, stops the Splash process and starts the other command. A profile that fails to start returns the node to the default engine and model.
+- Splash's `/status` reports the base model's ID for every profile, so the node goes by what it launched: `active_model` is the profile's ID, and the base model reads `cold` while a profile runs. A base model whose profile is listed reads `hot` only when the node itself launched it.
+- A profile whose ID is already the ID or an alias of an installed Splash model is skipped with an error in the log, and one whose command names a missing binary is left out. A malformed profile stops the node at start with an error.
+
+Without profiles, the node offers and launches Splash models with the engine's one command.
+
 ## Lending a node with no engine running
 
 `POST /v1/node/vacate` frees a node's memory for other work, such as a measurement that needs the whole machine, while the node program keeps the node:

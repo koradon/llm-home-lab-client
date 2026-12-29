@@ -20,6 +20,7 @@ from llm_home_lab_client.contract import TimingCeilings, timing_ceilings
 
 LOG = logging.getLogger(__name__)
 MANAGED_KIND = "managed"
+SPLASH_ENGINE = "splash"
 LOOPBACK_NAME = "localhost"
 DEFAULT_IDLE_READ_TIMEOUT_S = 300.0
 BREW_FORMULA = re.compile(r"[A-Za-z0-9][A-Za-z0-9@+._/-]*")
@@ -36,12 +37,23 @@ class Policy:
 
 
 @dataclass(frozen=True)
+class SplashProfile:
+    """A second way to launch a Splash model, offered as a model of its own named ``id``."""
+
+    id: str
+    base_model: str
+    command: tuple[str, ...]
+    required_files: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
 class EngineConfig:
     name: str
     kind: str
     listen: str
     command: tuple[str, ...]
     ready_path: str
+    profiles: tuple[SplashProfile, ...] = ()
 
     @property
     def port(self) -> int:
@@ -49,6 +61,17 @@ class EngineConfig:
         if port is None:
             raise ValueError(f"engine {self.name} listen URL has no port: {self.listen}")
         return port
+
+    def for_model(self, model_id: str, model_path: str) -> EngineConfig:
+        """Return the engine as launched for a catalog model: a profile brings its own command.
+
+        The ID alone is not enough: an installed model that shares a skipped profile's ID keeps
+        the engine's command. Its ``model_path`` is its own ID, never the profile's base model.
+        """
+        for profile in self.profiles:
+            if profile.id == model_id and profile.base_model == model_path:
+                return replace(self, command=profile.command)
+        return self
 
 
 @dataclass(frozen=True)
@@ -96,6 +119,59 @@ class NodeConfig:
         return engine
 
 
+def _strings(where: str, value: Any) -> tuple[str, ...]:
+    # A bare string would otherwise be read as one item per character.
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise ValueError(f"{where} must be a list of non-empty strings, not {value!r}")
+    return tuple(value)
+
+
+def _splash_profile(profile_id: str, spec: Any) -> SplashProfile:
+    where = f"engines.{SPLASH_ENGINE}.profiles.{profile_id}"
+    if not profile_id.strip():
+        raise ValueError(f"engines.{SPLASH_ENGINE}.profiles has a profile with an empty ID")
+    if not isinstance(spec, dict):
+        raise ValueError(f"{where} must be a table, not {spec!r}")
+    # A misspelled required_files would otherwise offer a profile whose files are missing.
+    unknown = sorted(spec.keys() - {"base_model", "command", "required_files"})
+    if unknown:
+        raise ValueError(f"{where} has unknown keys: {', '.join(unknown)}")
+    base_model = spec.get("base_model")
+    if not isinstance(base_model, str) or not base_model.strip():
+        raise ValueError(f"{where}.base_model must name a Splash model, not {base_model!r}")
+    command = _strings(f"{where}.command", spec.get("command"))
+    if not command:
+        raise ValueError(f"{where}.command must not be empty")
+    required_files = _strings(f"{where}.required_files", spec.get("required_files", []))
+    return SplashProfile(
+        id=profile_id,
+        base_model=base_model,
+        command=command,
+        required_files=tuple(Path(item).expanduser() for item in required_files),
+    )
+
+
+def _profiles(name: str, spec: dict[str, Any]) -> tuple[SplashProfile, ...]:
+    raw = spec.get("profiles")
+    if raw is None:
+        return ()
+    if name != SPLASH_ENGINE or spec["kind"] != MANAGED_KIND:
+        raise ValueError(
+            f"engines.{name}.profiles is not supported: only a managed {SPLASH_ENGINE} has profiles"
+        )
+    if not isinstance(raw, dict):
+        raise ValueError(f"engines.{name}.profiles must be a table, not {raw!r}")
+    profiles = tuple(_splash_profile(profile_id, table) for profile_id, table in raw.items())
+    base_models = {profile.base_model for profile in profiles}
+    for profile in profiles:
+        if profile.id in base_models:
+            raise ValueError(
+                f"engines.{name}.profiles.{profile.id} has the ID of a base model; "
+                "a profile needs an ID of its own"
+            )
+    return profiles
+
+
 def _engine(name: str, spec: dict[str, Any]) -> EngineConfig:
     return EngineConfig(
         name=name,
@@ -103,6 +179,7 @@ def _engine(name: str, spec: dict[str, Any]) -> EngineConfig:
         listen=str(spec["listen"]),
         command=tuple(str(part) for part in spec.get("command", [])),
         ready_path=str(spec.get("ready_path", "/health")),
+        profiles=_profiles(name, spec),
     )
 
 
